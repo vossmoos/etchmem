@@ -210,7 +210,14 @@ class MemoryService:
     def recall(self, query, scope=None, source=None, top_k=5,
                include_signals=True, as_of=None,
                as_of_basis: str = "ingest", quotes: str = "full",
-               writers: list[str] | None = None) -> list[RecallResult]:
+               writers: list[str] | None = None,
+               include_etches: bool = True) -> list[RecallResult]:
+        """Beliefs closest to `query`, blended with raw signals when `include_signals`.
+
+        `include_etches=False` searches raw signals only (with `source`, the texts one
+        writer deposited), so short beliefs in the same scope cannot crowd them out of
+        `top_k`. Raw signals are not served while time-travelling (`as_of`) or under
+        claims anonymization, so the result is then empty."""
         if settings.claims_anonymization:
             # Raw signals keep the original (non-anonymized) text for
             # provenance; never surface them through retrieval.
@@ -223,7 +230,8 @@ class MemoryService:
         results: dict[str, RecallResult] = {}
         # With a writer filter, rank a wider pool so filtered-out beliefs do not eat top_k.
         pool = top_k if writers is None else min(top_k * 5, 200)
-        candidates = self.stores.right.search_etches(qvec, top_k=pool, scope=scope)
+        candidates = (self.stores.right.search_etches(qvec, top_k=pool, scope=scope)
+                      if include_etches else [])
         partial = [] if writers is None else [
             e for e in (self.stores.right.get_etch(h.id) for h in candidates
                         if not _readable(h.row.get("source"), writers)

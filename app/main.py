@@ -139,7 +139,8 @@ def recall(req: RecallRequest) -> RecallResponse:
     results = get_service().recall(
         query=req.query, scope=req.scope, source=req.source, top_k=req.top_k,
         include_signals=req.include_signals, as_of=req.as_of,
-        as_of_basis=req.as_of_basis, quotes=req.quotes, writers=req.writers)
+        as_of_basis=req.as_of_basis, quotes=req.quotes, writers=req.writers,
+        include_etches=req.include_etches)
     return RecallResponse(query=req.query, as_of=req.as_of, results=results)
 
 
