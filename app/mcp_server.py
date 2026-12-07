@@ -102,9 +102,11 @@ def recall(
     as_of_basis: Literal["ingest", "event"] = "ingest",
     quotes: Literal["ref", "full"] = "full",
     writers: list[str] | None = None,
+    include_etches: bool = True,
 ) -> list[dict[str, Any]]:
     """Semantic recall over consolidated beliefs (etches), optionally blended
-    with fresh raw signals. Each belief has `details` (the wording) and a
+    with fresh raw signals. include_etches=False searches raw signals only:
+    with `source`, the texts one writer deposited (e.g. stored templates). Each belief has `details` (the wording) and a
     `quote`: who said it, in which source record, when, and an excerpt of the
     original text. quotes='ref' keeps the excerpt only where a belief has no
     wording, for shorter replies. Pass an ISO-8601 `as_of` for time-travel: what
@@ -112,7 +114,7 @@ def recall(
     results = _svc().recall(
         query=query, scope=scope, source=source, top_k=top_k,
         include_signals=include_signals, as_of=as_of, as_of_basis=as_of_basis,
-        quotes=quotes, writers=writers)
+        quotes=quotes, writers=writers, include_etches=include_etches)
     return [r.model_dump() for r in results]
 
 

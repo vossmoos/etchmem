@@ -568,6 +568,23 @@ for e in facts.settled(min_confidence=0.6):     # safe to state as fact
 print(facts.contested, "open questions")        # never in a customer reply
 ```
 
+### Searching deposited texts: raw signals only
+
+`recall` blends beliefs with fresh raw signals and returns one list of `top_k`. When the
+texts themselves are what you want, such as stored templates matched against a contact,
+the short beliefs those texts produced in the same scope outscore them and fill `top_k`.
+`include_etches: false` searches raw signals only; with `source`, only the texts that one
+writer deposited:
+
+```bash
+POST /v1/recall  {"query": "a platform lead in fintech", "scope": "draftwriter/kimchi",
+                  "source": "writer_api.universal_template", "include_etches": false, "top_k": 20}
+```
+
+Results are ranked by similarity, `origin` is `signal`, `content` is the deposited text.
+Raw signals are not served while time-travelling (`as_of`) or with claims anonymization
+on, so the result is then empty.
+
 ## Explainability by construction
 
 Every belief answers "why do you think that?" without extra tooling:
@@ -720,7 +737,7 @@ existing clients).
 | Endpoint | Purpose |
 |----------|---------|
 | `POST /remember` | Deposit a raw signal (`source`, `scope`, `extract_mode`, `occurred_at`, `context`, `context_parent`, `source_record_id`, `actor`). |
-| `POST /recall` | Semantic recall over beliefs; `scope` takes a list; `as_of` for time-travel. |
+| `POST /recall` | Semantic recall over beliefs; `scope` takes a list; `as_of` for time-travel; `include_etches: false` for raw signals only. |
 | `POST /sleep` | Run one worker tick now (batch → extract → fold). |
 | `POST /export` | Dump all etches to JSON files. |
 | `POST /associate` | What the memory holds for a phrase: matching beliefs, their subjects' facts, and connected nodes. |

@@ -79,6 +79,11 @@ class RecallRequest(BaseModel):
     source: str | None = None
     top_k: int = Field(5, ge=1, le=50)
     include_signals: bool = Field(True, description="Blend fresh raw signals from the left DB.")
+    include_etches: bool = Field(
+        True,
+        description="Search consolidated beliefs. False = raw signals only (needs "
+                    "include_signals): with `source`, the texts one writer deposited, "
+                    "ranked without beliefs of the same scope crowding them out.")
     as_of: str | None = Field(
         None,
         description="ISO-8601 time for time-travel recall. Returns the etch "
