@@ -9,7 +9,11 @@ Order:
   1. normalized-name match against stored aliases (deterministic);
   2. embedding fuzzy match against existing entities (>= sim threshold),
      unless the type is declared `match: exact`;
-  3. otherwise create a new entity.
+  3. for types declared `resolve_by: meaning`: the new subject's meaning (its
+     name plus the claim's value for the type's identity property) is compared
+     with the nearest subjects of its type in its scope, and a model decides
+     "same as one of these, or new";
+  4. otherwise create a new entity (unless the caller may only reinforce).
 
 Step 0 exists because embedding similarity is the wrong tool for catalogue
 identifiers. "MSM-0808" and "MSM-0809" are different products and nearly
@@ -27,9 +31,10 @@ because the worker is single-process and owns all writes to the right DB.
 """
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from app.config import settings
 from app.embeddings import EmbeddingProvider
@@ -37,7 +42,16 @@ from app.stores import Entity, RightStore
 from app.text import normalize_entity_name, slugify
 
 if TYPE_CHECKING:
+    from app.agents import SubjectJudge
     from app.ext import ExtRegistry
+
+log = logging.getLogger("etchmem.entities")
+
+
+def meaning_text(name: str, value: str | None) -> str:
+    """What a subject's meaning vector embeds: its name and its identity value."""
+    value = (value or "").strip()
+    return f"{name} — {value}" if value else name
 
 
 @dataclass
@@ -56,6 +70,8 @@ class ResolutionStats:
     ignored: int = 0         # declared `ignore: true`
     ambiguous: int = 0       # two identifiers in one name, no safe key
     unmatched: int = 0       # pattern declared but name carries no identifier
+    by_meaning: int = 0      # a model found it to be an existing subject by meaning
+    not_created: int = 0     # new subject from a reinforce-only source: dropped
 
     def reset(self) -> None:
         for f in self.__dataclass_fields__:
@@ -71,18 +87,24 @@ class EntityResolver:
         store: RightStore,
         embedder: EmbeddingProvider,
         registry: "ExtRegistry | None" = None,
+        judge: "Callable[[], SubjectJudge | None] | None" = None,
     ) -> None:
         self._store = store
         self._embed = embedder
+        self._judge = judge
         if registry is None:
             from app.ext import load_extensions
             registry = load_extensions()
         self._registry = registry
         self.stats = ResolutionStats()
 
-    def resolve(self, name: str, entity_type: str, scope: str | None) -> Entity | None:
+    def resolve(self, name: str, entity_type: str, scope: str | None, *,
+                meaning: str | None = None, create: bool = True) -> Entity | None:
         """Canonical entity for this surface name, or None when the declared
-        subject type is ignored."""
+        subject type is ignored, or when it would be new and `create` is False.
+
+        `meaning`: the claim's value for the type's identity property. Used only
+        by types declared `resolve_by: meaning`."""
         if self._registry.is_ignored(entity_type):
             self.stats.ignored += 1
             return None
@@ -116,7 +138,21 @@ class EntityResolver:
                     self.stats.by_fuzzy += 1
                     return self._maybe_add_alias(entity, norm)
 
-        # 3. create new
+        # 3. by meaning, for types that opt in: one small model call per new subject
+        by_meaning = key is None and self._registry.resolves_by_meaning(entity_type)
+        meaning_vec = None
+        if by_meaning:
+            meaning_vec = self._embed.embed_one(meaning_text(name, meaning))
+            found = self._match_meaning(name, entity_type, scope, meaning, meaning_vec)
+            if found is not None:
+                self.stats.by_meaning += 1
+                return self._maybe_add_alias(found, norm)
+
+        if not create:
+            self.stats.not_created += 1
+            return None
+
+        # 4. create new
         self.stats.created += 1
         now = time.time()
         entity = Entity(
@@ -130,7 +166,36 @@ class EntityResolver:
             embedding=vec,
         )
         self._store.upsert_entity(entity)
+        if by_meaning:
+            self._store.set_meaning(entity.id, (meaning or "").strip(), meaning_vec)
         return entity
+
+    def _match_meaning(self, name: str, entity_type: str, scope: str | None,
+                       meaning: str | None, vec) -> Entity | None:
+        """The existing subject of this type and scope that means the same, as a
+        model judges it among the nearest few; None when none does or no model
+        is reachable (then a new subject is created, as before)."""
+        from app.agents import SubjectView
+        from app.config import settings
+
+        k = max(0, settings.subject_meaning_candidates)
+        judge = self._judge() if self._judge else None
+        if k == 0 or judge is None:
+            return None
+        near = self._store.search_meaning(vec, scope=scope, entity_type=entity_type, top_k=k)
+        if not near:
+            return None
+        views = [SubjectView(e.name, m or "") for e, m, _sim in near]
+        try:
+            idx = judge.same_subject(entity_type, SubjectView(name, (meaning or "").strip()),
+                                     views)
+        except Exception:
+            log.exception("same-subject judgement failed for %r; creating a new subject",
+                          name)
+            return None
+        if idx is None or not 0 <= idx < len(near):
+            return None
+        return near[idx][0]
 
     def find(self, name: str, entity_type: str, scope: str | None = None) -> Entity | None:
         """An existing entity for this name, by key or alias; never creates one.

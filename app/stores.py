@@ -706,6 +706,43 @@ class RightStore:
                     token       VARCHAR,
                     created_at  {DOUBLE}
                 )""")
+            # A merged-away subject: where it went, when and why, and what it said
+            # (its identity wording, with the signals behind it, so an erasure can
+            # remove it). Its old belief versions stay under their old etch ids.
+            self._x("""
+                CREATE TABLE IF NOT EXISTS subject_merges (
+                    from_id      VARCHAR PRIMARY KEY,
+                    into_id      VARCHAR,
+                    scope        VARCHAR,
+                    type         VARCHAR,
+                    from_name    VARCHAR,
+                    from_aliases VARCHAR,
+                    from_values  VARCHAR,
+                    etch_ids     VARCHAR,
+                    claims_moved INTEGER,
+                    reason       VARCHAR,
+                    run_id       VARCHAR,
+                    merged_at    {DOUBLE}
+                )""")
+            # How two subjects of one type and scope relate after a model read both:
+            # distinct (looked alike, are not the same), conflict (cannot both
+            # hold) or conditional (both hold, under `condition`). a_id < b_id.
+            # `sig` fingerprints both meanings: a verdict counts only while the
+            # meanings it was given are unchanged.
+            self._x("""
+                CREATE TABLE IF NOT EXISTS subject_links (
+                    a_id        VARCHAR,
+                    b_id        VARCHAR,
+                    kind        VARCHAR,
+                    scope       VARCHAR,
+                    type        VARCHAR,
+                    condition   VARCHAR,
+                    reason      VARCHAR,
+                    sig         VARCHAR,
+                    run_id      VARCHAR,
+                    created_at  {DOUBLE},
+                    PRIMARY KEY (a_id, b_id)
+                )""")
             self._x("""
                 CREATE TABLE IF NOT EXISTS erasures (
                     id          VARCHAR PRIMARY KEY,
@@ -719,17 +756,27 @@ class RightStore:
                 "CREATE INDEX IF NOT EXISTS etches_entity_idx ON etches (entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_value_entity_idx ON etches (value_entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_scope_idx ON etches (scope)",
+                "CREATE INDEX IF NOT EXISTS entities_scope_type_idx ON entities (scope, type)",
+                "CREATE INDEX IF NOT EXISTS subject_merges_into_idx ON subject_merges (into_id)",
+                "CREATE INDEX IF NOT EXISTS subject_links_b_idx ON subject_links (b_id)",
             ):
                 self._x(sql)
             self._db.check_vector_dim("entities", "embedding")
+            self._db.check_vector_dim("entities", "meaning_embedding")
             self._db.check_vector_dim("etches", "embedding")
             self._db.vector_index("entities", "embedding")
+            self._db.vector_index("entities", "meaning_embedding")
             self._db.vector_index("etches", "embedding")
 
     # ── entities ─────────────────────────────────────────────────────────
 
     def _migrate(self) -> None:
         """Additive migration for right DBs created before relations existed."""
+        ecols = self._db.columns("entities")
+        if "meaning" not in ecols:
+            self._x("ALTER TABLE entities ADD COLUMN meaning VARCHAR")
+        if "meaning_embedding" not in ecols:
+            self._x("ALTER TABLE entities ADD COLUMN meaning_embedding {VECTOR}")
         cols = self._db.columns("etches")
         for col in ("value_entity_id", "details", "evidence", "value_weights"):
             if col not in cols:
@@ -866,8 +913,16 @@ class RightStore:
         return [(self._row_to_entity(r[:8]), 1.0 - float(r[8])) for r in rows]
 
     def upsert_entity(self, e: Entity) -> None:
+        """Write a subject's registry row. Its meaning index (set apart, see
+        `set_meaning`) is kept."""
         with self._lock:
-            self._x("DELETE FROM entities WHERE id = ?", [e.id])
+            if self._x("SELECT 1 FROM entities WHERE id = ?", [e.id]).fetchone():
+                self._x(
+                    """UPDATE entities SET name = ?, type = ?, aliases = ?, scope = ?,
+                       created_at = ?, updated_at = ?, embedding = {VEC} WHERE id = ?""",
+                    [e.name, e.type, _j(e.aliases), e.scope, e.created_at, e.updated_at,
+                     self._db.vec(e.embedding), e.id])
+                return
             self._x(
                 """INSERT INTO entities (id, name, type, aliases, scope, created_at,
                     updated_at, embedding)
@@ -885,6 +940,223 @@ class RightStore:
     def count_entities(self) -> int:
         with self._lock:
             return int(self._x("SELECT count(*) FROM entities").fetchone()[0])
+
+    # ── subject reconciliation ───────────────────────────────────────────
+
+    def scope_types(self, types: Sequence[str],
+                    scope: str | Sequence[str] | None = None) -> list[tuple[str | None, str]]:
+        """The (scope, type) pairs that hold subjects of these types."""
+        if not types:
+            return []
+        tc, tp = _in("type", list(types))
+        clauses, params = [tc], tp
+        sc, sp = scope_clause("scope", scope)
+        if sc:
+            clauses.append(sc); params.extend(sp)
+        with self._lock:
+            rows = self._x(f"""SELECT DISTINCT scope, type FROM entities
+                               WHERE {' AND '.join(clauses)} ORDER BY scope, type""",
+                           params).fetchall()
+        return [(r[0], r[1]) for r in rows]
+
+    def _scope_type(self, scope: str | None, entity_type: str) -> tuple[str, list[Any]]:
+        if scope is None:
+            return "scope IS NULL AND type = ?", [entity_type]
+        return "scope = ? AND type = ?", [scope, entity_type]
+
+    def entities_page(self, scope: str | None, entity_type: str, *, after: str = "",
+                      limit: int = 200) -> list[tuple[Entity, str | None, list[float] | None]]:
+        """One page of subjects of a type in a scope, by id (keyset paging):
+        (entity, stored meaning, meaning vector or None)."""
+        where, params = self._scope_type(scope, entity_type)
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {_ENTITY_COLS}, meaning, meaning_embedding
+                    FROM entities WHERE {where} AND id > ? ORDER BY id LIMIT ?""",
+                [*params, after, limit]).fetchall()
+        return [(self._row_to_entity(r[:8]), r[8], _vec(r[9])) for r in rows]
+
+    def count_subjects(self, scope: str | None, entity_type: str) -> int:
+        where, params = self._scope_type(scope, entity_type)
+        with self._lock:
+            return int(self._x(f"SELECT count(*) FROM entities WHERE {where}",
+                               params).fetchone()[0])
+
+    def set_meaning(self, entity_id: str, text: str | None, vec) -> None:
+        with self._lock:
+            self._x("UPDATE entities SET meaning = ?, meaning_embedding = {VEC} WHERE id = ?",
+                    [text, self._db.vec(vec), entity_id])
+
+    def meaning_of(self, entity_id: str) -> tuple[str | None, list[float] | None]:
+        with self._lock:
+            r = self._x("SELECT meaning, meaning_embedding FROM entities WHERE id = ?",
+                        [entity_id]).fetchone()
+        return (r[0], _vec(r[1])) if r else (None, None)
+
+    def search_meaning(self, qvec, *, scope: str | None, entity_type: str,
+                       top_k: int = 8) -> list[tuple[Entity, str | None, float]]:
+        """Subjects of ONE type in ONE scope, nearest by meaning. Never crosses
+        scopes: a scope of None matches only subjects without a scope."""
+        where, params = self._scope_type(scope, entity_type)
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {_ENTITY_COLS}, meaning, {{DIST:meaning_embedding}} AS dist
+                    FROM entities WHERE meaning_embedding IS NOT NULL AND {where}
+                    ORDER BY dist LIMIT ?""",
+                [self._db.vec(qvec), *params, top_k]).fetchall()
+        return [(self._row_to_entity(r[:8]), r[8], 1.0 - float(r[9])) for r in rows]
+
+    def add_merge(self, *, from_id: str, into_id: str, scope: str | None, entity_type: str,
+                  from_name: str, from_aliases: list[str], from_values: list[dict],
+                  etch_ids: list[str], claims_moved: int, reason: str, run_id: str) -> None:
+        with self._lock:
+            self._x("DELETE FROM subject_merges WHERE from_id = ?", [from_id])
+            self._x(
+                """INSERT INTO subject_merges (from_id, into_id, scope, type, from_name,
+                    from_aliases, from_values, etch_ids, claims_moved, reason, run_id,
+                    merged_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [from_id, into_id, scope, entity_type, from_name, _j(from_aliases),
+                 _j(from_values), _j(etch_ids), claims_moved, reason, run_id, time.time()])
+            # Whatever was merged into the merged-away subject now lives on.
+            self._x("UPDATE subject_merges SET into_id = ? WHERE into_id = ?",
+                    [into_id, from_id])
+
+    def merged_into(self, entity_id: str) -> str | None:
+        """Where a merged-away subject went (followed to the end), else None."""
+        seen, current = set(), entity_id
+        while True:
+            with self._lock:
+                r = self._x("SELECT into_id FROM subject_merges WHERE from_id = ?",
+                            [current]).fetchone()
+            if not r or r[0] in seen:
+                return None if current == entity_id else current
+            seen.add(current)
+            current = r[0]
+
+    def merges_into(self, entity_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Every merge record whose subject now lives in one of these."""
+        if not entity_ids:
+            return []
+        clause, params = _in("into_id", list(entity_ids))
+        with self._lock:
+            rows = self._x(
+                f"""SELECT from_id, into_id, scope, type, from_name, from_aliases,
+                           from_values, etch_ids, claims_moved, reason, run_id, merged_at
+                    FROM subject_merges WHERE {clause} ORDER BY merged_at, from_id""",
+                params).fetchall()
+        return [{"from_id": r[0], "into_id": r[1], "scope": r[2], "type": r[3],
+                 "from_name": r[4], "from_aliases": _u(r[5], []),
+                 "from_values": _u(r[6], []), "etch_ids": _u(r[7], []),
+                 "claims_moved": r[8], "reason": r[9], "run_id": r[10],
+                 "merged_at": r[11]} for r in rows]
+
+    def set_merge_values(self, from_id: str, values: list[dict]) -> None:
+        with self._lock:
+            self._x("UPDATE subject_merges SET from_values = ? WHERE from_id = ?",
+                    [_j(values), from_id])
+
+    def delete_merges(self, from_ids: Sequence[str]) -> None:
+        if not from_ids:
+            return
+        clause, params = _in("from_id", list(from_ids))
+        with self._lock:
+            self._x(f"DELETE FROM subject_merges WHERE {clause}", params)
+
+    def count_merges(self) -> int:
+        with self._lock:
+            return int(self._x("SELECT count(*) FROM subject_merges").fetchone()[0])
+
+    def upsert_link(self, a_id: str, b_id: str, kind: str, *, scope: str | None,
+                    entity_type: str, condition: str = "", reason: str = "",
+                    sig: str = "", run_id: str = "") -> None:
+        a_id, b_id = sorted((a_id, b_id))
+        with self._lock:
+            self._x("DELETE FROM subject_links WHERE a_id = ? AND b_id = ?", [a_id, b_id])
+            self._x(
+                """INSERT INTO subject_links (a_id, b_id, kind, scope, type, condition,
+                    reason, sig, run_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                [a_id, b_id, kind, scope, entity_type, condition, reason, sig, run_id,
+                 time.time()])
+
+    def links_for(self, entity_ids: Sequence[str],
+                  kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        if not entity_ids:
+            return []
+        ca, pa = _in("a_id", list(entity_ids))
+        cb, pb = _in("b_id", list(entity_ids))
+        where, params = f"({ca} OR {cb})", pa + pb
+        if kinds:
+            ck, pk = _in("kind", list(kinds))
+            where += f" AND {ck}"; params += pk
+        with self._lock:
+            rows = self._x(
+                f"""SELECT a_id, b_id, kind, scope, type, condition, reason, sig, run_id,
+                           created_at FROM subject_links WHERE {where}
+                    ORDER BY created_at, a_id, b_id""", params).fetchall()
+        return [{"a_id": r[0], "b_id": r[1], "kind": r[2], "scope": r[3], "type": r[4],
+                 "condition": r[5], "reason": r[6], "sig": r[7], "run_id": r[8],
+                 "created_at": r[9]} for r in rows]
+
+    def repoint_links(self, from_id: str, into_id: str) -> None:
+        """A merged-away subject's links now belong to the subject it went into.
+        A link between the two becomes moot and is dropped."""
+        for link in self.links_for([from_id]):
+            with self._lock:
+                self._x("DELETE FROM subject_links WHERE a_id = ? AND b_id = ?",
+                        [link["a_id"], link["b_id"]])
+            other = link["b_id"] if link["a_id"] == from_id else link["a_id"]
+            if other in (from_id, into_id):
+                continue
+            existing = [x for x in self.links_for([into_id]) if other in (x["a_id"], x["b_id"])]
+            # A conflict or condition outranks a plain "distinct".
+            if existing and (existing[0]["kind"] != "distinct" or link["kind"] == "distinct"):
+                continue
+            self.upsert_link(into_id, other, link["kind"], scope=link["scope"],
+                             entity_type=link["type"], condition=link["condition"] or "",
+                             reason=link["reason"] or "", sig="", run_id=link["run_id"] or "")
+
+    def delete_links(self, entity_ids: Sequence[str]) -> None:
+        if not entity_ids:
+            return
+        ca, pa = _in("a_id", list(entity_ids))
+        cb, pb = _in("b_id", list(entity_ids))
+        with self._lock:
+            self._x(f"DELETE FROM subject_links WHERE {ca} OR {cb}", pa + pb)
+
+    def count_links(self, kinds: Sequence[str]) -> int:
+        clause, params = _in("kind", list(kinds))
+        with self._lock:
+            return int(self._x(f"SELECT count(*) FROM subject_links WHERE {clause}",
+                               params).fetchone()[0])
+
+    def repoint_context(self, from_id: str, into_id: str) -> None:
+        """Where a merged-away subject came up now counts for the canonical one."""
+        with self._lock:
+            rows = self._x("SELECT context_id, mentions, last_seen_at FROM context_subjects "
+                           "WHERE entity_id = ?", [from_id]).fetchall()
+            self._x("DELETE FROM context_subjects WHERE entity_id = ?", [from_id])
+            self._x("DELETE FROM anon_tokens WHERE entity_id = ?", [from_id])
+        for ctx, mentions, last in rows:
+            with self._lock:
+                self._x(
+                    """INSERT INTO context_subjects VALUES (?, ?, ?, ?)
+                       ON CONFLICT (context_id, entity_id) DO UPDATE SET
+                         mentions = context_subjects.mentions + excluded.mentions,
+                         last_seen_at = greatest(context_subjects.last_seen_at, excluded.last_seen_at)""",
+                    [ctx, into_id, mentions, last])
+
+    def delete_etch_head(self, etch_id: str) -> None:
+        """Remove a belief's head and keep its versions (a merged-away subject's
+        history stays auditable under its old etch id)."""
+        with self._lock:
+            self._x("DELETE FROM etches WHERE id = ?", [etch_id])
+
+    def delete_versions(self, etch_id: str) -> int:
+        with self._lock:
+            n = int(self._x("SELECT count(*) FROM etch_versions WHERE etch_id = ?",
+                            [etch_id]).fetchone()[0])
+            self._x("DELETE FROM etch_versions WHERE etch_id = ?", [etch_id])
+        return n
 
     # ── anonymization tokens ─────────────────────────────────────────────
 

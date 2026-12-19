@@ -39,7 +39,8 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from app import __version__
 from app.config import settings
 from app.schemas import (
-    AssociateRequest, AssociateResponse, ContextResponse, DossierResponse,
+    AssociateRequest, AssociateResponse, ConsolidateRequest, ConsolidateResponse,
+    ContextResponse, DossierResponse,
     EtchListResponse, ExportResponse, ForgetRequest, ForgetResponse, HealthResponse,
     HistoryResponse, KnowledgeResponse, RecallRequest, RecallResponse, RememberRequest,
     RememberResponse, SignalRecordResponse, SleepResponse, StatsResponse, VersionOut,
@@ -202,6 +203,19 @@ def sleep() -> SleepResponse:
         return SleepResponse(**get_service().sleep())
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"sleep failed: {exc}") from exc
+
+
+@router.post("/admin/consolidate", response_model=ConsolidateResponse)
+def consolidate(req: ConsolidateRequest) -> ConsolidateResponse:
+    """Merge duplicate subjects and mark contradicting ones, for entity types
+    declared `consolidate: true`. A dry run (the default) judges and reports
+    without changing anything; read its `text` before running it for real."""
+    try:
+        return ConsolidateResponse(**get_service().consolidate(
+            scope=req.scope, entity_type=req.entity_type, dry_run=req.dry_run,
+            max_clusters=req.max_clusters))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/export", response_model=ExportResponse)

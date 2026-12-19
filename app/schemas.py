@@ -143,6 +143,27 @@ class EvidenceOut(BaseModel):
     max_trust: float = 0.0
 
 
+class SubjectSide(BaseModel):
+    """One subject of a conflict, with the weight of what it rests on."""
+    entity_id: str
+    entity_name: str
+    meaning: str = ""
+    confidence: float | None = None
+    signals: int = 0
+    sources: list[str] = Field(default_factory=list)
+
+
+class SubjectConflictOut(BaseModel):
+    """Another subject this one contradicts (kind 'conflict'), or that holds next
+    to it under a condition (kind 'conditional'). Nothing picks a winner: both
+    sides carry their evidence, so a client can choose by weight."""
+    kind: Literal["conflict", "conditional"]
+    condition: str = ""
+    reason: str = ""
+    this: SubjectSide
+    other: SubjectSide
+
+
 class RecallResult(BaseModel):
     id: str
     content: str
@@ -163,6 +184,7 @@ class RecallResult(BaseModel):
     values: list[ValueWeight] = Field(default_factory=list)
     created_at: float = 0.0
     updated_at: float | None = None
+    subject_conflicts: list[SubjectConflictOut] = Field(default_factory=list)
 
 
 class RecallResponse(BaseModel):
@@ -182,6 +204,7 @@ class SleepResponse(BaseModel):
     etches_updated: int
     contested: int
     claims_dropped: int = 0
+    claims_not_reinforcing: int = 0
     subject_retries: int = 0
     relations_resolved: int = 0
     reverse_retired: int = 0
@@ -215,6 +238,10 @@ class EtchOut(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     created_at: float
     updated_at: float
+    subject_conflicts: list[SubjectConflictOut] = Field(
+        default_factory=list,
+        description="Subjects this belief's subject contradicts or holds next to under "
+                    "a condition, as found by subject consolidation.")
 
 
 class ExportResponse(BaseModel):
@@ -461,9 +488,36 @@ class ForgetResponse(BaseModel):
     etches_refolded: int = 0
     versions_redacted: int = 0
     versions_deleted: int = 0
+    merge_records_updated: int = Field(
+        0, description="Records of merged subjects that lost wording or were removed.")
     refold: Literal["done", "pending", "none"] = Field(
         "none", description="'pending' = beliefs that lost evidence are blanked now and "
                             "re-consolidated on the next worker tick.")
+
+
+# ── subject consolidation ────────────────────────────────────────────────────
+
+class ConsolidateRequest(BaseModel):
+    scope: str | None = Field(None, description="One scope; empty = every scope.")
+    entity_type: str | None = Field(
+        None, description="One type; empty = every type declared `consolidate: true`.")
+    dry_run: bool = Field(
+        True, description="True (default): judge and report, merge nothing. Only the "
+                          "derived meaning index is written.")
+    max_clusters: int | None = Field(
+        None, ge=0, description="Model calls allowed in this run; default "
+                                "ETCHMEM_CONSOLIDATE_MAX_CLUSTERS.")
+
+
+class ConsolidateResponse(BaseModel):
+    run_id: str
+    dry_run: bool
+    started_at: float
+    finished_at: float
+    budget_exhausted: bool = False
+    totals: dict[str, int] = Field(default_factory=dict)
+    types: list[dict[str, Any]] = Field(default_factory=list)
+    text: str = Field("", description="The report as a person reads it.")
 
 
 # ── stats / health ───────────────────────────────────────────────────────────
@@ -478,6 +532,8 @@ class StatsResponse(BaseModel):
     etches: int
     contested: int
     scopes: list[str]
+    subjects_merged: int = Field(0, description="Subjects merged into another by consolidation.")
+    subject_conflicts: int = Field(0, description="Pairs of subjects marked as conflicting.")
     sources_without_trust: list[str] = Field(
         default_factory=list,
         description="Deposit sources seen but not declared in a `sources:` block "

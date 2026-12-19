@@ -53,6 +53,25 @@ A top-level `sources:` block declares how far each deposit source is believed
 see README "Confidence". It is declared here, by the domain owner, and never
 accepted from the depositing caller.
 
+Subject reconciliation (opt-in per entity type, all off by default):
+
+    entities:
+      - type: guideline
+        resolve_by: meaning          # name (default) | meaning
+        identity_property: statement
+        consolidate: true            # periodic merge of duplicate subjects
+        consolidate_sim: 0.8         # optional: candidate similarity floor
+        judge_model: ""              # optional: model for the same/new judgement
+
+`resolve_by: meaning` compares a NEW subject's meaning (its name plus the
+claim's value for `identity_property`) with existing subjects of the type in
+the same scope, and lets a model decide "same as one of these, or new". The
+name match still runs first. `consolidate: true` lets the consolidation job
+cluster subjects of the type by meaning, merge confirmed duplicates into one
+canonical subject and mark contradicting subjects. A source may declare
+`reinforce_only: true`: its signals then add evidence to existing subjects
+but never create new ones (for evidence that confirms, such as approvals).
+
 `kind: attribute` is reserved for non-belief annotations (a sidecar that should
 NOT go through conflict resolution). It is parsed and surfaced in the registry
 but, until a generic `attributes` column exists, is not yet persisted — only
@@ -69,6 +88,8 @@ import yaml
 
 MATCH_EXACT = "exact"
 MATCH_FUZZY = "fuzzy"
+RESOLVE_BY_NAME = "name"
+RESOLVE_BY_MEANING = "meaning"
 
 _IDENT_PUNCT = re.compile(r"[\s_]+")
 
@@ -113,6 +134,18 @@ class EntitySpec:
     ignore              Drop claims about this subject type entirely. For
                         identifiers that are addressing, not knowledge —
                         ticket numbers, message ids, order references.
+    resolve_by          "name" (default, today's behaviour) or "meaning": a new
+                        subject is compared by meaning with existing subjects of
+                        its type in its scope, and a model decides same or new.
+    identity_property   The property that says what a subject IS (for a
+                        guideline, its `statement`). Its value, with the name,
+                        is the subject's meaning.
+    consolidate         Let the consolidation job merge duplicate subjects of
+                        this type and mark contradicting ones. Default off.
+    consolidate_sim     Per-type floor of meaning similarity for a pair to be
+                        offered to the model (else settings.consolidate_sim).
+    judge_model         Model for same/new and cluster judgements of this type
+                        (else settings.subject_model, else claim_model).
     """
     type: str
     description: str = ""
@@ -121,6 +154,11 @@ class EntitySpec:
     sim_threshold: float | None = None
     ignore: bool = False
     domain: str = ""
+    resolve_by: str = RESOLVE_BY_NAME
+    identity_property: str | None = None
+    consolidate: bool = False
+    consolidate_sim: float | None = None
+    judge_model: str = ""
 
     @property
     def regex(self) -> re.Pattern[str] | None:
@@ -153,6 +191,9 @@ class SourceSpec:
     trust: float
     description: str = ""
     domain: str = ""
+    # Evidence such as approvals ("this draft was fine") may only add weight to
+    # subjects that already exist; it never creates new ones. Default off.
+    reinforce_only: bool = False
 
 
 @dataclass
@@ -360,6 +401,41 @@ class ExtRegistry:
         spec = self.entity_spec(entity_type)
         return bool(spec and spec.match == MATCH_EXACT)
 
+    # ── subject reconciliation (opt-in) ─────────────────────────────────────
+
+    def resolves_by_meaning(self, entity_type: str | None) -> bool:
+        spec = self.entity_spec(entity_type)
+        return bool(spec and not spec.ignore and spec.resolve_by == RESOLVE_BY_MEANING)
+
+    def consolidates(self, entity_type: str | None) -> bool:
+        spec = self.entity_spec(entity_type)
+        return bool(spec and not spec.ignore and spec.consolidate)
+
+    def identity_property(self, entity_type: str | None) -> str | None:
+        spec = self.entity_spec(entity_type)
+        return spec.identity_property if spec else None
+
+    def consolidated_types(self) -> list[str]:
+        return [e.type for e in self.entities if self.consolidates(e.type)]
+
+    def reconciles(self) -> bool:
+        """Does any type opt in to meaning resolution or consolidation?"""
+        return any(self.resolves_by_meaning(e.type) or self.consolidates(e.type)
+                   for e in self.entities)
+
+    def consolidate_sim(self, entity_type: str | None, default: float) -> float:
+        spec = self.entity_spec(entity_type)
+        if spec and spec.consolidate_sim is not None:
+            return spec.consolidate_sim
+        return default
+
+    def judge_model(self, entity_type: str | None) -> str:
+        spec = self.entity_spec(entity_type)
+        return spec.judge_model if spec else ""
+
+    def reinforce_only(self, source: str | None) -> bool:
+        return any(s.reinforce_only for s in self.sources if s.name == source)
+
     def sim_threshold(self, entity_type: str | None, default: float) -> float:
         spec = self.entity_spec(entity_type)
         if spec and spec.sim_threshold is not None:
@@ -391,6 +467,11 @@ def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
     if match not in (MATCH_EXACT, MATCH_FUZZY):
         match = MATCH_FUZZY
     pattern = raw.get("identifier_pattern")
+    resolve_by = str(raw.get("resolve_by", RESOLVE_BY_NAME)).strip().lower()
+    if resolve_by not in (RESOLVE_BY_NAME, RESOLVE_BY_MEANING):
+        resolve_by = RESOLVE_BY_NAME
+    ident = raw.get("identity_property")
+    csim = raw.get("consolidate_sim")
     return EntitySpec(
         type=str(raw["type"]).strip(),
         description=str(raw.get("description", "")).strip(),
@@ -399,14 +480,21 @@ def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
         sim_threshold=float(thresh) if thresh is not None else None,
         ignore=bool(raw.get("ignore", False)),
         domain=domain,
+        resolve_by=resolve_by,
+        identity_property=(str(ident).strip() or None) if ident else None,
+        consolidate=bool(raw.get("consolidate", False)),
+        consolidate_sim=float(csim) if csim is not None else None,
+        judge_model=str(raw.get("judge_model") or "").strip(),
     )
 
 
 def _coerce_source(name: str, raw, domain: str) -> SourceSpec | None:
     """`name: {trust: 0.9, description: ...}` or the short form `name: 0.9`."""
     name = name.strip()
+    reinforce = False
     if isinstance(raw, dict):
         value, desc = raw.get("trust"), str(raw.get("description", "")).strip()
+        reinforce = bool(raw.get("reinforce_only", False))
     else:
         value, desc = raw, ""
     try:
@@ -415,7 +503,8 @@ def _coerce_source(name: str, raw, domain: str) -> SourceSpec | None:
         return None
     if not name or not 0.0 <= trust <= 1.0:
         return None
-    return SourceSpec(name=name, trust=trust, description=desc, domain=domain)
+    return SourceSpec(name=name, trust=trust, description=desc, domain=domain,
+                      reinforce_only=reinforce)
 
 
 def load_extensions(path: str | None = None) -> ExtRegistry:

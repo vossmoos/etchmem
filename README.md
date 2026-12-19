@@ -513,6 +513,84 @@ as one indexed lookup rather than a text search. And `associate` can walk it.
 
 `relations_resolved` on every `/sleep` counts the edges built.
 
+## Reconciling subjects: duplicates merged, contradictions marked
+
+The fold reconciles the values of one property on one subject. For subject types
+that opt in, etchmem also reconciles subjects with each other: two subjects that
+say the same thing in other words become one subject with their evidence added
+up, and two subjects that contradict each other ("X" and "not X") are marked as a
+conflict instead of standing side by side unrelated. Off by default; types that
+do not opt in, and every existing client, behave exactly as before.
+
+```yaml
+entities:
+  - type: guideline
+    resolve_by: meaning            # name (default) | meaning
+    identity_property: statement   # the property that says what the subject IS
+    consolidate: true              # periodic merge of duplicates
+    # consolidate_sim: 0.5         # optional per-type candidate floor
+    # judge_model: openai:gpt-5.5  # optional per-type model for the judgements
+sources:
+  approvals:
+    trust: 0.5
+    reinforce_only: true           # may add evidence, never create a subject
+```
+
+**At extraction (`resolve_by: meaning`).** The exact and fuzzy name match still
+run first. When they would create a new subject, its meaning (name plus the
+claim's value for `identity_property`) is compared with the nearest subjects of
+its type in its scope (`ETCHMEM_SUBJECT_MEANING_CANDIDATES`, 8), and one small
+model call decides "same as one of these, or new". On "same" the new name
+becomes an alias and the new wording counts as evidence for the existing one.
+Cost: one extra call per new subject of an opted-in type, none otherwise.
+
+**Consolidation (`consolidate: true`).** A job, per scope and type, in pages:
+
+1. embeds each subject's meaning (a stored vector, refreshed when the identity
+   value changes);
+2. finds each subject's nearest subjects by meaning, in the same scope and type;
+3. forms clusters of at most `ETCHMEM_CONSOLIDATE_CLUSTER_MAX` subjects around
+   the best-connected ones;
+4. asks a model, per cluster, which subjects are one, which contradict
+   (`conflict`) and which both hold under a condition (`conditional`, with the
+   condition);
+5. merges each confirmed group into the subject with the most evidence:
+   aliases are united, claims and relations re-pointed, the merged subjects'
+   identity claims become corroboration of the canonical wording, and beliefs
+   are refolded. A merge record keeps which subject went where, when, why and
+   what it said; old belief versions stay under their old ids;
+6. records conflicts and conditions as subject links. Nothing picks a winner.
+
+Then it runs again on the merged subjects, until no new pair is left
+(`ETCHMEM_CONSOLIDATE_MAX_PASSES`). Pairs a model already judged are not asked
+again while their meanings are unchanged, so a second run over unchanged data
+makes no merges and no model calls. It never crosses scopes and never touches a
+type that did not opt in.
+
+Run it on demand, dry run first (the default):
+
+```bash
+curl -X POST localhost:8000/v1/admin/consolidate -H 'content-type: application/json' \
+     -d '{"scope": "support", "entity_type": "guideline"}'          # report only
+curl -X POST localhost:8000/v1/admin/consolidate -H 'content-type: application/json' \
+     -d '{"scope": "support", "entity_type": "guideline", "dry_run": false}'
+```
+
+The response's `text` is the readable report: per scope and type, subjects
+before and after, every merge (canonical wording, merged wordings, why) and every
+conflict. A dry run writes nothing but the meaning index. Or set
+`ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` to run it from the worker.
+
+What clients see: `/v1/etches`, `/v1/entity/{ref}/etches` and `/v1/recall` carry
+`subject_conflicts` on each belief of a conflicting subject: the kind, the
+condition, and both sides with their evidence (signals, sources, confidence), so
+a client chooses by weight. The Explorer shows them. A merged-away name or id
+still resolves to the canonical subject. `/v1/stats` counts `subjects_merged`
+and `subject_conflicts`. `/v1/forget` follows merges: forgetting a signal
+removes its evidence from the canonical subject, refolds it and blanks the old
+versions and merge records that held its wording; forgetting a subject by any of
+its names removes everything merged into it.
+
 ## Three ways to ask
 
 | You know | Operation | Returns |
@@ -748,6 +826,7 @@ existing clients).
 | `GET /signal/{id}` | What one signal became: status, context, focus, subjects, associations, claims. |
 | `GET /context/{id}` | One conversation: its focus and its signals in order. |
 | `POST /forget` | Erase a subject, source records or signals; returns the erasure report. |
+| `POST /admin/consolidate` | Merge duplicate subjects and mark conflicting ones for types declared `consolidate: true`; `dry_run` (default true) only reports. |
 | `GET /erasures` | Erasure tombstones: id, time, reason, counts. No personal data. |
 | `GET /stats` | Queue depths + counts (signals/claims/entities/etches/contested). |
 | `GET /health` | Liveness + active config (database engine, whether a key is required). Never needs a key. |
@@ -902,6 +981,14 @@ Via environment / `.env` (see `.env.example`). Highlights:
   top of the conversation focus and what is linked to it.
   `ETCHMEM_EXTRACT_KNOWN_LABELS` (10) — labels per subject and property shown
   to the verify step. `ETCHMEM_VERIFY_CLAIMS` (true).
+- `ETCHMEM_SUBJECT_MODEL` — model for subject judgements (same/new, cluster
+  confirmation); empty = `ETCHMEM_CLAIM_MODEL`. `ETCHMEM_SUBJECT_MEANING_CANDIDATES` (8).
+- `ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` (0 = only on demand),
+  `ETCHMEM_CONSOLIDATE_SIM` (0.5), `ETCHMEM_CONSOLIDATE_NEIGHBORS` (40),
+  `ETCHMEM_CONSOLIDATE_CLUSTER_MAX` (40), `ETCHMEM_CONSOLIDATE_PAGE_SIZE` (200),
+  `ETCHMEM_CONSOLIDATE_MAX_PASSES` (30), `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS`
+  (2000 model calls per run), `ETCHMEM_CONSOLIDATE_CONCURRENCY` (4) — see
+  "Reconciling subjects".
 - `ETCHMEM_CONTEXT_WINDOW_SECONDS` (7200) — how long a channel's focus carries
   over into a new thread.
 - `ETCHMEM_EXTRACT_LLM_BATCH_SIZE` (6) / `ETCHMEM_EXTRACT_CONCURRENCY` (4) —

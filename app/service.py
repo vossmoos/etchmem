@@ -26,7 +26,7 @@ from app.schemas import (
     AssociateNode, AssociateResponse, ClaimOut, DossierResponse, EdgeOut,
     EtchListResponse, KnowledgeResponse, EntityOut, EtchOut, ListedEtchOut, Quote, RecallResult,
     ContextResponse, ContextSignalOut, ContextSubjectOut, ForgetResponse, SignalOut,
-    SignalRecordResponse, VersionOut,
+    SignalRecordResponse, SubjectConflictOut, SubjectSide, VersionOut,
 )
 from app.stores import C_NEW, ERASED, S_BATCHED, S_EXTRACTED, S_NEW, Etch, Signal, Stores
 from app.worker import Pipeline, TickSummary
@@ -139,6 +139,7 @@ class MemoryService:
         embedder: EmbeddingProvider | None = None,
         extractor: ClaimExtractor | None = None,
         resolver: ConflictResolver | None = None,
+        judge=None,
     ) -> None:
         self.embedder = embedder or build_embedder()
         self.stores = Stores(settings.data_dir, self.embedder.dim,
@@ -148,9 +149,10 @@ class MemoryService:
         # (only extract/fold need them).
         self._extractor = extractor
         self._resolver = resolver
+        self._judge = judge
         self._pipeline: Pipeline | None = None
         if extractor is not None and resolver is not None:
-            self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver)
+            self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver, judge)
 
     # ── remember ────────────────────────────────────────────────────────────
 
@@ -286,7 +288,11 @@ class MemoryService:
                     source=h.row.get("source"), scope=h.row.get("scope"),
                     created_at=h.row.get("created_at", 0.0))
 
-        return sorted(results.values(), key=lambda r: r.score, reverse=True)[:top_k]
+        ranked = sorted(results.values(), key=lambda r: r.score, reverse=True)[:top_k]
+        self._attach_conflicts([r for r in ranked if r.origin == "etch"],
+                               {r.id: r.entity_id for r in ranked
+                                if r.origin == "etch" and r.entity_id})
+        return ranked
 
     # ── sleep (manual tick) ──────────────────────────────────────────────────
 
@@ -349,8 +355,73 @@ class MemoryService:
             for item in out:
                 if item.id in views:
                     _reduce(item, views[item.id])
+        self._attach_conflicts(out, {e.id: e.entity_id for e, _ in rows})
         return EtchListResponse(etches=out, count=len(out), total=total,
                                 limit=limit, offset=offset)
+
+    # ── subject conflicts (from consolidation) ───────────────────────────────
+
+    def _side(self, entity_id: str, cache: dict) -> SubjectSide | None:
+        if entity_id in cache:
+            return cache[entity_id]
+        right = self.stores.right
+        ent = right.get_entity(entity_id)
+        side = None
+        if ent is not None:
+            from app.ext import load_extensions
+            prop = load_extensions().identity_property(ent.type)
+            etches = right.etches_for_entity(ent.id)
+            ident = next((x for x in etches if x.property == prop), None)
+            basis = [ident] if ident else etches
+            sources = sorted({src["source"] for x in basis
+                              for src in (x.evidence or {}).get("sources", [])
+                              if isinstance(src, dict) and src.get("source")}
+                             or {s.strip() for x in basis for s in (x.source or "").split(",")
+                                 if s.strip()})
+            side = SubjectSide(
+                entity_id=ent.id, entity_name=ent.name,
+                meaning=ident.current_value if ident else "",
+                confidence=ident.confidence if ident else None,
+                signals=len({sid for x in basis for sid in x.source_ids}),
+                sources=sources)
+        cache[entity_id] = side
+        return side
+
+    def subject_conflicts(self, entity_ids: list[str]) -> dict[str, list[SubjectConflictOut]]:
+        """entity id → the conflicts and conditions consolidation marked on it."""
+        out: dict[str, list[SubjectConflictOut]] = {}
+        ids = list(dict.fromkeys(entity_ids))
+        if not ids:
+            return out
+        cache: dict = {}
+        wanted = set(ids)
+        for link in self.stores.right.links_for(ids, kinds=["conflict", "conditional"]):
+            for this_id, other_id in ((link["a_id"], link["b_id"]), (link["b_id"], link["a_id"])):
+                if this_id not in wanted:
+                    continue
+                this, other = self._side(this_id, cache), self._side(other_id, cache)
+                if this is None or other is None:
+                    continue
+                out.setdefault(this_id, []).append(SubjectConflictOut(
+                    kind=link["kind"], condition=link["condition"] or "",
+                    reason=link["reason"] or "", this=this, other=other))
+        return out
+
+    def _attach_conflicts(self, beliefs: list, subject_of: dict[str, str]) -> None:
+        found = self.subject_conflicts(list(subject_of.values()))
+        for b in beliefs:
+            b.subject_conflicts = found.get(subject_of.get(b.id, ""), [])
+
+    # ── consolidation ────────────────────────────────────────────────────────
+
+    def consolidate(self, *, scope: str | None = None, entity_type: str | None = None,
+                    dry_run: bool = True, max_clusters: int | None = None) -> dict:
+        """Merge duplicate subjects and mark contradicting ones, for the types
+        declared `consolidate: true`. `dry_run` reports and changes nothing."""
+        from app.consolidate import Consolidator
+        pipeline = self._get_pipeline()
+        return Consolidator(pipeline).run(scope=scope or None, entity_type=entity_type or None,
+                                          dry_run=dry_run, max_clusters=max_clusters).to_dict()
 
     # ── know ─────────────────────────────────────────────────────────
 
@@ -405,6 +476,7 @@ class MemoryService:
                 _reduce(out[-1], views[e.id])
         self._attach_quotes(out, as_of_ts, as_of_basis, full=quotes == "full",
                             claim_ids={e.id: e.claim_ids for e in beliefs}, writers=writers)
+        self._attach_conflicts(out, {e.id: e.entity_id for e in beliefs})
         return KnowledgeResponse(
             entity=EntityOut(id=entity.id, name=entity.name, type=entity.type,
                              aliases=entity.aliases, scope=entity.scope),
@@ -468,6 +540,10 @@ class MemoryService:
         limited to `scope` when given."""
         scope = _scopes(scope)
         found = self.stores.right.get_entity(ref)
+        if found is None:
+            # A subject merged into another by consolidation: its id still answers.
+            into = self.stores.right.merged_into(ref)
+            found = self.stores.right.get_entity(into) if into else None
         if found is not None:
             return [found] if _in_scope(found.scope, scope) else []
         from app.ext import load_extensions
@@ -720,6 +796,30 @@ class MemoryService:
         report.claims_deleted = left.delete_claims(sorted(delete_claims))
         report.signals_deleted = left.delete_signals(sorted(doomed))
 
+        # Subjects merged into an affected one by consolidation: their old belief
+        # versions still hold what the erased signals said, and their merge
+        # records may hold the erased wording.
+        merged = self._merged_history({eid for eid, _ in affected_pairs} | subject_ids)
+        for rec in merged:
+            if rec["into_root"] in subject_ids:
+                for etch_id in rec["etch_ids"]:
+                    report.versions_deleted += right.delete_versions(etch_id)
+                continue
+            kept = [v for v in rec["from_values"]
+                    if not set(v.get("signals") or []) & doomed]
+            if len(kept) != len(rec["from_values"]):
+                right.set_merge_values(rec["from_id"], kept)
+                report.merge_records_updated += 1
+            for etch_id in rec["etch_ids"]:
+                prop = etch_id.split("::", 1)[1] if "::" in etch_id else ""
+                if (rec["into_root"], prop) in affected_pairs:
+                    report.versions_redacted += right.redact_versions(etch_id, note)
+        gone = [r["from_id"] for r in merged if r["into_root"] in subject_ids]
+        if gone:
+            right.delete_merges(gone)
+            right.delete_links(gone)
+            report.merge_records_updated += len(gone)
+
         # Beliefs.
         refold = False
         for entity_id, prop in sorted(affected_pairs):
@@ -747,6 +847,7 @@ class MemoryService:
             for e in right.etches_for_entity(subj.id):      # any not reached via claims
                 report.versions_deleted += right.delete_etch(e.id)
                 report.etches_deleted += 1
+            right.delete_links([subj.id])
             right.delete_entity(subj.id)
 
         if refold:
@@ -765,6 +866,23 @@ class MemoryService:
                           report.model_dump(exclude={"erasure_id", "reason"}))
         return report
 
+    def _merged_history(self, entity_ids: set[str]) -> list[dict]:
+        """Every merge record that ends in one of these subjects, however many
+        merges deep, each with `into_root`: the subject it ends in now."""
+        right = self.stores.right
+        out, frontier, root = [], list(entity_ids), {x: x for x in entity_ids}
+        seen: set[str] = set()
+        while frontier:
+            recs = [r for r in right.merges_into(frontier) if r["from_id"] not in seen]
+            frontier = []
+            for r in recs:
+                seen.add(r["from_id"])
+                r["into_root"] = root.get(r["into_id"], r["into_id"])
+                root[r["from_id"]] = r["into_root"]
+                out.append(r)
+                frontier.append(r["from_id"])
+        return out
+
     # ── stats ────────────────────────────────────────────────────────────────
 
     def stats(self) -> dict:
@@ -780,6 +898,8 @@ class MemoryService:
             "contested": self.stores.right.count_contested(),
             "scopes": left.scopes(),
             "sources_without_trust": self._sources_without_trust(),
+            "subjects_merged": self.stores.right.count_merges(),
+            "subject_conflicts": self.stores.right.count_links(["conflict"]),
         }
 
     def _sources_without_trust(self) -> list[str]:
@@ -796,7 +916,8 @@ class MemoryService:
         if self._pipeline is None:
             self._extractor = self._extractor or build_claim_extractor()
             self._resolver = self._resolver or build_conflict_resolver()
-            self._pipeline = Pipeline(self.stores, self.embedder, self._extractor, self._resolver)
+            self._pipeline = Pipeline(self.stores, self.embedder, self._extractor,
+                                      self._resolver, self._judge)
         return self._pipeline
 
     @staticmethod

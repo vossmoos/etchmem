@@ -129,6 +129,38 @@ class Settings(BaseSettings):
     verify_claims: bool = True
     verify_model: str = ""
 
+    # ── Subject reconciliation (only for entity types that opt in) ─────────
+    # Types declared `resolve_by: meaning` in ext/*.yaml: a new subject is compared
+    # by meaning (name + identity property) with the `subject_meaning_candidates`
+    # most similar subjects of its type and scope; one small model call decides
+    # "same as one of these, or new". Empty model = claim_model.
+    subject_model: str = ""
+    subject_meaning_candidates: int = 8
+    # Types declared `consolidate: true`: the consolidation job clusters subjects
+    # by meaning, a model confirms or splits each cluster, confirmed duplicates
+    # are merged and contradicting subjects are marked.
+    #   consolidate_interval_seconds  how often the worker runs it; 0 = never
+    #                                 (run it on demand: POST /v1/admin/consolidate)
+    #   consolidate_sim               meaning similarity floor for a candidate pair
+    #   consolidate_neighbors         nearest subjects looked at per subject
+    #   consolidate_cluster_max       subjects per model call
+    #   consolidate_page_size         subjects read per page (memory bound)
+    #   consolidate_max_passes        rounds per run (merged groups meet again)
+    #   consolidate_max_clusters      model calls per run, so a run stays bounded
+    #   consolidate_concurrency       parallel model calls
+    #
+    # The floor is low on purpose: a small multilingual embedding (MiniLM) puts
+    # paraphrases of one subject anywhere from 0.5 to 0.95, and every pair offered
+    # is confirmed by the model anyway. Raise it to make fewer model calls.
+    consolidate_interval_seconds: float = 0.0
+    consolidate_sim: float = 0.5
+    consolidate_neighbors: int = 40
+    consolidate_cluster_max: int = 40
+    consolidate_page_size: int = 200
+    consolidate_max_passes: int = 30
+    consolidate_max_clusters: int = 2000
+    consolidate_concurrency: int = 4
+
     # ── Event time ─────────────────────────────────────────────────────────
     # Which wins when a signal declares `occurred_at` AND the extractor reads a
     # date out of the text:
@@ -252,6 +284,16 @@ _ENV_ALIASES = {
     "extract_known_labels": "ETCHMEM_EXTRACT_KNOWN_LABELS",
     "resolve_model": "ETCHMEM_RESOLVE_MODEL",
     "verify_claims": "ETCHMEM_VERIFY_CLAIMS",
+    "subject_model": "ETCHMEM_SUBJECT_MODEL",
+    "subject_meaning_candidates": "ETCHMEM_SUBJECT_MEANING_CANDIDATES",
+    "consolidate_interval_seconds": "ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS",
+    "consolidate_sim": "ETCHMEM_CONSOLIDATE_SIM",
+    "consolidate_neighbors": "ETCHMEM_CONSOLIDATE_NEIGHBORS",
+    "consolidate_cluster_max": "ETCHMEM_CONSOLIDATE_CLUSTER_MAX",
+    "consolidate_page_size": "ETCHMEM_CONSOLIDATE_PAGE_SIZE",
+    "consolidate_max_passes": "ETCHMEM_CONSOLIDATE_MAX_PASSES",
+    "consolidate_max_clusters": "ETCHMEM_CONSOLIDATE_MAX_CLUSTERS",
+    "consolidate_concurrency": "ETCHMEM_CONSOLIDATE_CONCURRENCY",
     "verify_model": "ETCHMEM_VERIFY_MODEL",
     "subject_retry_enabled": "ETCHMEM_SUBJECT_RETRY_ENABLED",
     "claims_anonymization": "ETCHMEM_CLAIMS_ANONYMIZATION",

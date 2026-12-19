@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
@@ -51,6 +52,7 @@ class TickSummary:
     etches_updated: int = 0
     contested: int = 0
     claims_dropped: int = 0          # subjects declared `ignore: true` in ext/
+    claims_not_reinforcing: int = 0  # new subject from a reinforce-only source
     claims_unsupported: int = 0      # claims the verify step found the signal not to state
     subject_retries: int = 0         # signals re-read after a compound entity_name
     relations_resolved: int = 0      # claim values resolved to an entity (edges)
@@ -140,6 +142,7 @@ class Pipeline:
         embedder: EmbeddingProvider,
         extractor: ClaimExtractor,
         resolver: ConflictResolver,
+        judge=None,
     ) -> None:
         self._s = stores
         self._embed = embedder
@@ -147,16 +150,50 @@ class Pipeline:
         self._resolver = resolver
         from app.ext import load_extensions
         self._registry = load_extensions()
-        self._entities = EntityResolver(stores.right, embedder, self._registry)
+        # The subject judge is needed only by types that opt in to meaning
+        # resolution or consolidation; it is built on first use.
+        self._judge = judge
+        self._judge_failed = False
+        self._entities = EntityResolver(stores.right, embedder, self._registry,
+                                        judge=self.subject_judge)
+        # One writer at a time: the worker tick, an on-demand consolidation and
+        # the refold after an erasure all write claims, subjects and beliefs.
+        self.write_lock = threading.RLock()
+
+    @property
+    def registry(self):
+        return self._registry
+
+    @property
+    def stores(self) -> Stores:
+        return self._s
+
+    @property
+    def embedder(self) -> EmbeddingProvider:
+        return self._embed
+
+    def subject_judge(self):
+        """The model that decides whether two subjects are one; None when no type
+        opts in, or when it cannot be built (no key): then nothing is matched by
+        meaning and subjects are created as before."""
+        if self._judge is None and not self._judge_failed and self._registry.reconciles():
+            try:
+                from app.agents import build_subject_judge
+                self._judge = build_subject_judge(self._registry)
+            except Exception:
+                log.exception("subject judge unavailable; meaning resolution is off")
+                self._judge_failed = True
+        return self._judge
 
     # ── one full tick ──────────────────────────────────────────────────────
 
     def run_once(self) -> TickSummary:
         summary = TickSummary()
-        self.batch_pass(summary)
-        self.extract_pass(summary)
-        self.fold_pass(summary)
-        self._s.left.expire()
+        with self.write_lock:
+            self.batch_pass(summary)
+            self.extract_pass(summary)
+            self.fold_pass(summary)
+            self._s.left.expire()
         return summary
 
     # ── Stage 1: batch / dedup ───────────────────────────────────────────────
@@ -276,12 +313,28 @@ class Pipeline:
 
             touched: list[str] = []
             claims = self._repair_compound_subjects(rep, kept, summary)
+            meanings = self._meanings(claims)
+            # A reinforce-only source (approvals: "this draft was fine") adds
+            # evidence to subjects that exist; it never creates one.
+            create = not all(self._registry.reinforce_only(m.source) for m in members)
+            by_meaning: set[tuple[str, str]] = set()
             for ec in claims:
-                subjects = self._subjects_for(ec, rep.scope)
+                refused = self._entities.stats.not_created
+                matched = self._entities.stats.by_meaning
+                subjects = self._subjects_for(
+                    ec, rep.scope, meaning=meanings.get((ec.entity_name, ec.entity_type)),
+                    create=create)
+                if self._entities.stats.by_meaning > matched:
+                    by_meaning.add((ec.entity_name, ec.entity_type))
+                if subjects and (ec.entity_name, ec.entity_type) in by_meaning:
+                    ec = self._as_canonical(ec, subjects[0])
                 if not subjects:
                     # Ignored subject type, or a name we could not attach a fact
                     # to safely. Unattached beats attached to the wrong thing.
-                    summary.claims_dropped += 1
+                    if self._entities.stats.not_created > refused:
+                        summary.claims_not_reinforcing += 1
+                    else:
+                        summary.claims_dropped += 1
                     continue
                 for entity in subjects:
                     self._write_claim(ec, entity, rep, sources, evidence_ids,
@@ -517,7 +570,36 @@ class Pipeline:
         good = [c for c in claims if not self._compound(c)]
         return good + [c for c in fixed.claims if not self._compound(c)]
 
-    def _subjects_for(self, ec, scope):
+    def _as_canonical(self, ec, entity):
+        """A subject found by meaning says the same thing in other words: its
+        identity claim becomes evidence for the existing subject's wording, so the
+        belief gains weight instead of flipping between paraphrases."""
+        prop = self._registry.identity_property(ec.entity_type)
+        if not prop or ec.property != prop:
+            return ec
+        held = [c for c in self._s.left.claims_for_pair(entity.id, prop)
+                if c.polarity == "asserted"]
+        if not held:
+            return ec
+        top = max(held, key=lambda c: (c.corroboration_count, -c.created_at))
+        if normalize_value(ec.value) == top.value_norm:
+            return ec
+        return ec.model_copy(update={"value": top.value, "detail": None})
+
+    def _meanings(self, claims) -> dict[tuple[str, str], str]:
+        """(subject name, type) → what the subject means, for types resolved by
+        meaning: the claim's value (or wording) for the type's identity property."""
+        out: dict[tuple[str, str], str] = {}
+        for ec in claims:
+            if not self._registry.resolves_by_meaning(ec.entity_type):
+                continue
+            prop = self._registry.identity_property(ec.entity_type)
+            if prop and ec.property == prop and ec.polarity == "asserted":
+                out.setdefault((ec.entity_name, ec.entity_type),
+                               (ec.detail or ec.value or "").strip())
+        return out
+
+    def _subjects_for(self, ec, scope, *, meaning: str | None = None, create: bool = True):
         """The single subject one claim is about, or nothing.
 
         There is no distribution step here by design. Whether a compound name
@@ -529,7 +611,8 @@ class Pipeline:
         """
         if self._compound(ec):
             return []
-        one = self._entities.resolve(ec.entity_name, ec.entity_type, scope)
+        one = self._entities.resolve(ec.entity_name, ec.entity_type, scope,
+                                     meaning=meaning, create=create)
         return [one] if one is not None else []
 
     def _resolve_object(self, ec, scope):
@@ -613,6 +696,10 @@ class Pipeline:
         return {s.id: s.source for s in self._s.left.signals_by_ids(ids)}
 
     def fold_pass(self, summary: TickSummary) -> None:
+        with self.write_lock:
+            self._fold_pass(summary)
+
+    def _fold_pass(self, summary: TickSummary) -> None:
         pairs = list(self._s.left.pairs_with_new_claims())
         seen_pairs = set(pairs)
         i = 0
@@ -781,6 +868,7 @@ class WorkerLoop:
         self._pipeline = pipeline
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._last_consolidation = time.time()
 
     def start(self) -> None:
         if self._task is None:
@@ -793,13 +881,32 @@ class WorkerLoop:
             await self._task
             self._task = None
 
+    def _consolidate_due(self) -> bool:
+        every = settings.consolidate_interval_seconds
+        if not every or every <= 0 or not self._pipeline.registry.consolidated_types():
+            return False
+        return time.time() - self._last_consolidation >= every
+
+    def _consolidate(self) -> None:
+        from app.consolidate import Consolidator
+        self._last_consolidation = time.time()
+        report = Consolidator(self._pipeline).run(dry_run=False).to_dict()
+        log.info("subject consolidation: %s", report["totals"])
+
     async def _run(self) -> None:
         log.info("etchmem worker loop started (interval=%ss)", settings.worker_interval_seconds)
+        # The first consolidation waits one interval: a restart is not a reason to run it.
+        self._last_consolidation = time.time()
         while not self._stop.is_set():
             try:
                 await asyncio.to_thread(self._pipeline.run_once)
             except Exception:  # never let the loop die
                 log.exception("worker tick failed")
+            if self._consolidate_due():
+                try:
+                    await asyncio.to_thread(self._consolidate)
+                except Exception:
+                    log.exception("subject consolidation failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=settings.worker_interval_seconds)
             except asyncio.TimeoutError:

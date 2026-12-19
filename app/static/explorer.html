@@ -145,6 +145,10 @@
   .badge.settled { color: var(--settled); background: var(--settled-bg); }
   .badge.contested { color: var(--contested); background: var(--contested-bg); }
   .badge.signal { color: var(--signal); background: var(--signal-bg); }
+  .badge.conflict { color: var(--contested); background: var(--contested-bg); }
+  .belief-conflicts { margin: 6px 0 0; padding: 6px 10px; font-size: 13px;
+    border-left: 3px solid var(--contested); background: var(--contested-bg); }
+  .belief-conflicts div + div { margin-top: 4px; }
   .belief-value { font-size: 14px; color: var(--ink); margin: 8px 0 10px;
                   padding-left: 12px; border-left: 3px solid var(--accent); }
   .belief-narrative { color: var(--body); font-size: 13px; margin-bottom: 12px; }
@@ -444,16 +448,25 @@ function beliefEntry(r) {
     <span class="conf">Confidence
       <span class="conf-track"><span class="conf-fill" style="width:${pct(r.confidence)}%"></span></span>
       ${pct(r.confidence)}%</span>` : "";
+  const conflicts = (r.subject_conflicts || []).map(c => `
+      <div><strong>${c.kind === "conditional" ? "Holds under a condition with" : "Conflicts with"}</strong>
+        ${esc(c.other.entity_name)}: ${esc(c.other.meaning || "")}
+        <span class="prop">(${c.other.signals} signals${c.other.confidence != null ? `, ${pct(c.other.confidence)}%` : ""}
+        against ${c.this.signals} here)</span>
+        ${c.condition ? `<br><em>Condition:</em> ${esc(c.condition)}` : ""}</div>`).join("");
+  const conflictBadge = (r.subject_conflicts || []).some(c => c.kind === "conflict")
+    ? `<span class="badge conflict">conflict</span>` : "";
   const dossier = r.origin === "etch" ? `
     <button class="dossier-link" data-etch="${esc(r.id)}">Belief dossier &rarr;</button>` : "";
   return `
   <article class="belief">
     <div class="belief-top">
       <div class="belief-subject">${subject}</div>
-      <span class="badge ${status}">${esc(status)}</span>
+      <span class="badge ${status}">${esc(status)}</span>${conflictBadge}
     </div>
     ${r.value ? `<div class="belief-value">${esc(r.value)}</div>` : ""}
     <div class="belief-narrative">${esc(r.content)}</div>
+    ${conflicts ? `<div class="belief-conflicts">${conflicts}</div>` : ""}
     <div class="belief-foot">
       ${conf}
       ${r.version != null ? `<span>Version ${r.version}</span>` : ""}
