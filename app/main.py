@@ -8,6 +8,8 @@ The API lives under /v1 (the unprefixed paths below still answer, as before):
   POST /v1/associate         — beliefs for a phrase, their subjects, connected nodes
   GET  /v1/entity/{ref}/etches — every belief about one subject
   GET  /v1/etches            — every etch matching filters (scope, property, entity_type...)
+  GET  /v1/values            — single values of `match: meaning` properties: list or search
+  POST /v1/admin/consolidate — fold restated values, mark contradicting ones (dry run default)
   POST /v1/sleep             — run one worker tick now (batch → extract → fold)
   POST /v1/export            — dump all etches to JSON files
   POST /v1/forget            — erase a subject, source records or signals; returns a report
@@ -40,7 +42,7 @@ from app import __version__
 from app.config import settings
 from app.schemas import (
     AssociateRequest, AssociateResponse, ConsolidateRequest, ConsolidateResponse,
-    ContextResponse, DossierResponse,
+    ContextResponse, DossierResponse, ValueListResponse,
     EtchListResponse, ExportResponse, ForgetRequest, ForgetResponse, HealthResponse,
     HistoryResponse, KnowledgeResponse, RecallRequest, RecallResponse, RememberRequest,
     RememberResponse, SignalRecordResponse, SleepResponse, StatsResponse, VersionOut,
@@ -197,25 +199,42 @@ def etches(scope: list[str] | None = Query(default=None),
                                 limit=limit, offset=offset, writers=writers)
 
 
+@router.get("/values", response_model=ValueListResponse)
+def values(scope: list[str] | None = Query(default=None),
+           property: list[str] | None = Query(default=None),
+           entity: str | None = None, q: str | None = None,
+           limit: int = 100, offset: int = 0, active_only: bool = True,
+           writers: list[str] | None = Query(default=None)) -> ValueListResponse:
+    """Single values of properties compared by meaning (`match: meaning`).
+
+    Without `q`: every value matching `scope` / `property` / `entity`, newest
+    first. With `q`: the values closest in meaning to that text, within the
+    same filters. Each value carries its evidence and what it contradicts.
+    """
+    return get_service().values(scope=scope, property=property, entity=entity, q=q,
+                                limit=limit, offset=offset, active_only=active_only,
+                                writers=writers)
+
+
+@router.post("/admin/consolidate", response_model=ConsolidateResponse)
+def consolidate(req: ConsolidateRequest | None = None) -> ConsolidateResponse:
+    """Fold restatements among values compared by meaning and mark the ones that
+    contradict. A dry run by default: it reports what it would do."""
+    req = req or ConsolidateRequest()
+    try:
+        return ConsolidateResponse(**get_service().consolidate(
+            scope=req.scope, property=req.property, dry_run=req.dry_run,
+            max_clusters=req.max_clusters))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
 @router.post("/sleep", response_model=SleepResponse)
 def sleep() -> SleepResponse:
     try:
         return SleepResponse(**get_service().sleep())
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"sleep failed: {exc}") from exc
-
-
-@router.post("/admin/consolidate", response_model=ConsolidateResponse)
-def consolidate(req: ConsolidateRequest) -> ConsolidateResponse:
-    """Merge duplicate subjects and mark contradicting ones, for entity types
-    declared `consolidate: true`. A dry run (the default) judges and reports
-    without changing anything; read its `text` before running it for real."""
-    try:
-        return ConsolidateResponse(**get_service().consolidate(
-            scope=req.scope, entity_type=req.entity_type, dry_run=req.dry_run,
-            max_clusters=req.max_clusters))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/export", response_model=ExportResponse)

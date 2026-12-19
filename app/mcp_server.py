@@ -195,6 +195,27 @@ def etches(
 
 
 @mcp.tool()
+def values(
+    scope: str | list[str] | None = None,
+    property: str | list[str] | None = None,
+    entity: str | None = None,
+    q: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Single values of properties that hold many values compared by meaning.
+
+    Without `q`: every value matching the filters, newest first, e.g. all
+    values of one property for one tenant: scope='acme', property='guideline'.
+    With `q`: the values closest in meaning to that text, within the same
+    filters. Each value comes with its full wording, how many signals stated it,
+    its sources, and the values it contradicts (`conflicts`): memory does not
+    pick a winner between those, you do. `entity` narrows to one subject."""
+    return _svc().values(scope=scope, property=property, entity=entity, q=q,
+                         limit=limit, offset=offset).model_dump()
+
+
+@mcp.tool()
 def sleep() -> dict[str, int]:
     """Run one full pipeline tick now: batch (dedup) → extract (claims) →
     fold (etches). Returns counts of work done."""

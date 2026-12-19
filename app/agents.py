@@ -711,33 +711,11 @@ class PydanticAIConflictResolver(ConflictResolver):
         return self._agent.run_sync(prompt).output
 
 
-# ── Subject reconciliation: same subject, or a different one? ────────────────
+# ── Factories ─────────────────────────────────────────────────────────────────
 
-@dataclass(frozen=True)
-class SubjectView:
-    """One subject as the judge sees it: its name and what it means (the value of
-    the type's identity property), plus a few other facts."""
-    name: str
-    meaning: str = ""
-    facts: tuple[str, ...] = ()
+# ── Values compared by meaning: a restatement, or a new value? ───────────────
 
-
-class SameSubject(BaseModel):
-    match: int | None = Field(
-        None, description="The number of the existing subject that is the SAME subject "
-                          "as the new one, or null when none is.")
-    reason: str = ""
-
-
-class SubjectGroup(BaseModel):
-    canonical: str = Field("", description="The one statement every member makes, "
-                                           "in one sentence.")
-    members: list[int] = Field(..., description="Numbers of subjects that are one and the "
-                                                "same subject (two or more).")
-    reason: str = ""
-
-
-class SubjectTension(BaseModel):
+class ValueTension(BaseModel):
     a: int
     b: int
     kind: Literal["conflict", "conditional"] = Field(
@@ -747,44 +725,81 @@ class SubjectTension(BaseModel):
     reason: str = ""
 
 
+class ValueContradiction(BaseModel):
+    value: int = Field(..., description="Number of the existing value the new one "
+                                        "contradicts.")
+    kind: Literal["conflict", "conditional"] = "conflict"
+    condition: str = ""
+    reason: str = ""
+
+
+class SameValueVerdict(BaseModel):
+    match: int | None = Field(
+        None, description="The number of the existing value the new one RESTATES, or "
+                          "null when it restates none of them.")
+    contradicts: list[ValueContradiction] = Field(default_factory=list)
+    reason: str = ""
+
+
+class ValueGroup(BaseModel):
+    canonical: str = Field("", description="The one statement every member makes, "
+                                           "in one sentence.")
+    members: list[int] = Field(..., description="Numbers of values that state the same "
+                                                "thing (two or more).")
+    reason: str = ""
+
+
 class ClusterVerdict(BaseModel):
-    groups: list[SubjectGroup] = Field(default_factory=list)
-    tensions: list[SubjectTension] = Field(default_factory=list)
+    groups: list[ValueGroup] = Field(default_factory=list)
+    tensions: list[ValueTension] = Field(default_factory=list)
+
+
+@dataclass
+class SameValue:
+    """match: index of the candidate the new value restates, or None.
+    contradicts: (index, kind, condition, reason) for candidates it contradicts."""
+    match: int | None = None
+    contradicts: list[tuple[int, str, str, str]] = field(default_factory=list)
 
 
 @dataclass
 class ClusterJudgement:
-    """groups: lists of member indexes that are one subject. tensions: (a, b, kind,
+    """groups: lists of member indexes that state one thing. tensions: (a, b, kind,
     condition, reason) between members that contradict or hold under conditions."""
     groups: list[list[int]] = field(default_factory=list)
     tensions: list[tuple[int, int, str, str, str]] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)      # one per group
 
 
-_SAME_SUBJECT_SYSTEM = """\
-You are etchmem's subject matcher. Memory holds subjects of one type, each with a
-name and its meaning. A new subject was just read from a signal. Decide whether
-it is the SAME subject as one of the existing ones.
+_SAME_VALUE_SYSTEM = """\
+You are etchmem's value matcher. Memory holds several values of one property of
+one subject. A new value was just read from a signal. Decide whether it RESTATES
+one of the existing values.
 
-The same subject: the two state the same thing in other words. Whatever holds for
+A restatement: the two state the same thing in other words. Whatever holds for
 one holds for the other.
 
-Not the same:
+Not a restatement:
 - they state opposite things ("X" against "not X");
 - one is narrower, holds only under a condition the other does not have, or adds
   something the other does not state;
-- they are about different things that merely share words or a name prefix.
+- they share a topic or words but say different things.
 
-When in doubt, answer null: a wrong match merges two different subjects, a missed
-one is repaired later.
+contradicts: existing values the new one cannot hold together with: kind
+"conflict". When a condition reconciles the two (one holds when C, the other when
+not C), kind "conditional" with that condition. Real contradictions only; never
+the value you matched.
+
+When in doubt, answer match null: a wrong match folds two different values into
+one, a missed one is repaired later.
 """
 
 _CLUSTER_SYSTEM = """\
-You are etchmem's subject consolidator. You get several subjects of one type from
-one memory, numbered, each with a name and its meaning. They were picked because
-they look alike; many of them are NOT the same subject.
+You are etchmem's value consolidator. You get several values of one property of
+one subject, numbered. They were picked because they look alike; many of them
+do NOT state the same thing.
 
-groups: subjects that state the SAME thing: the same fact, requirement or idea,
+groups: values that state the SAME thing: the same fact, requirement or idea,
 however worded, and also when each states it for a different specific example.
 Write that shared statement as `canonical`, then keep only members that state it.
 The test: whatever the canonical statement says, every member says too, and no
@@ -795,80 +810,71 @@ member says anything more.
   "returned items must be unused" → three statements about returns; they share
   a topic but say different things.
 Never group a statement with its opposite ("X" / "not X") or with a version that
-holds only under a condition. Every subject is in at most one group.
+holds only under a condition. Every value is in at most one group.
 
-tensions: pairs of subjects (by number) that cannot both hold: kind "conflict".
+tensions: pairs of values (by number) that cannot both hold: kind "conflict".
 When a condition reconciles them (one holds when C, the other when not C), kind
 "conditional" with that condition in `condition`. Do not invent a condition the
-subjects do not support. Report real contradictions only.
+values do not support. Report real contradictions only.
 
-A wrong group merges different subjects for good; a missed one is found again in
-the next run. When unsure, leave a subject out.
+A wrong group folds different values into one for good; a missed one is found
+again in the next run. When unsure, leave a value out.
 """
 
 
-def _subject_lines(subjects: list[SubjectView]) -> list[str]:
-    lines = []
-    for i, v in enumerate(subjects):
-        line = f"[{i}] {v.name}"
-        if v.meaning:
-            line += f"\n    means: {v.meaning}"
-        if v.facts:
-            line += "\n    " + "; ".join(v.facts)
-        lines.append(line)
-    return lines
+def _numbered(values: list[str]) -> str:
+    return "\n".join(f"[{i}] {' '.join((v or '').split())[:600]}" for i, v in enumerate(values))
 
 
-class SubjectJudge(ABC):
-    """The two model judgements subject reconciliation needs. Stubs override both."""
+class ValueJudge(ABC):
+    """Decides whether wordings state the same thing. `prop` names the property;
+    every text is one value's wording (its label and, when kept, its detail)."""
 
     @abstractmethod
-    def same_subject(self, entity_type: str, new: SubjectView,
-                     candidates: list[SubjectView]) -> int | None:
-        """Index of the candidate that is the same subject as `new`, or None."""
+    def same_value(self, prop: str, new: str, candidates: list[str]) -> SameValue:
+        """Does `new` restate one of `candidates`, and which does it contradict?"""
 
     @abstractmethod
-    def judge_cluster(self, entity_type: str,
-                      subjects: list[SubjectView]) -> ClusterJudgement:
-        """Which of these subjects are one subject, and which contradict."""
+    def judge_cluster(self, prop: str, values: list[str]) -> ClusterJudgement:
+        """Which of these values state one thing, and which contradict."""
 
 
-class PydanticAISubjectJudge(SubjectJudge):
+class PydanticAIValueJudge(ValueJudge):
     def __init__(self, model: str | None = None,
                  registry: "ExtRegistry | None" = None) -> None:
         self._model = model
         self._registry = registry
         self._agents: dict[tuple[str, str], object] = {}
 
-    def _agent(self, entity_type: str, kind: str):
+    def _agent(self, prop: str, kind: str):
         from pydantic_ai import Agent
 
-        spec = (self._registry.judge_model(entity_type) if self._registry else "") or ""
-        model = spec or self._model or settings.subject_model or settings.claim_model
+        spec = (self._registry.judge_model(prop) if self._registry else "") or ""
+        model = spec or self._model or settings.value_model or settings.claim_model
         key = (model, kind)
         if key not in self._agents:
-            output, system = ((SameSubject, _SAME_SUBJECT_SYSTEM) if kind == "same"
+            output, system = ((SameValueVerdict, _SAME_VALUE_SYSTEM) if kind == "same"
                               else (ClusterVerdict, _CLUSTER_SYSTEM))
             self._agents[key] = Agent(model_for(model), output_type=output,
                                       system_prompt=system, model_settings=model_settings())
         return self._agents[key]
 
-    def same_subject(self, entity_type, new, candidates):
+    def same_value(self, prop, new, candidates):
         if not candidates:
-            return None
-        prompt = (f"Subject type: {entity_type}\n\nNew subject:\n"
-                  + _subject_lines([new])[0].replace("[0] ", "", 1)
-                  + "\n\nExisting subjects:\n" + "\n".join(_subject_lines(candidates)))
-        out = self._agent(entity_type, "same").run_sync(prompt).output
-        if out.match is None or not 0 <= out.match < len(candidates):
-            return None
-        return out.match
+            return SameValue()
+        prompt = (f"Property: {prop}\n\nNew value:\n{' '.join(new.split())[:600]}"
+                  f"\n\nExisting values:\n{_numbered(candidates)}")
+        out = self._agent(prop, "same").run_sync(prompt).output
+        n = len(candidates)
+        match = out.match if out.match is not None and 0 <= out.match < n else None
+        return SameValue(match=match, contradicts=[
+            (c.value, c.kind, c.condition.strip(), c.reason.strip())
+            for c in out.contradicts if 0 <= c.value < n and c.value != match])
 
-    def judge_cluster(self, entity_type, subjects):
-        prompt = (f"Subject type: {entity_type}\n\nSubjects:\n"
-                  + "\n".join(_subject_lines(subjects)))
-        out = self._agent(entity_type, "cluster").run_sync(prompt).output
-        n = len(subjects)
+    def judge_cluster(self, prop, values):
+        out = self._agent(prop, "cluster").run_sync(
+            f"Property: {prop}\n\nValues:\n{_numbered(values)}").output
+        n = len(values)
         seen: set[int] = set()
         groups, reasons = [], []
         for g in out.groups:
@@ -876,14 +882,16 @@ class PydanticAISubjectJudge(SubjectJudge):
             if len(members) >= 2:
                 seen.update(members)
                 groups.append(members)
-                reasons.append((g.canonical.strip() + (" — " if g.canonical.strip()
-                                and g.reason.strip() else "") + g.reason.strip()))
+                canonical, reason = g.canonical.strip(), g.reason.strip()
+                reasons.append(canonical + (" — " if canonical and reason else "") + reason)
         tensions = [(t.a, t.b, t.kind, t.condition.strip(), t.reason.strip())
                     for t in out.tensions if 0 <= t.a < n and 0 <= t.b < n and t.a != t.b]
         return ClusterJudgement(groups=groups, tensions=tensions, reasons=reasons)
 
 
-# ── Factories ─────────────────────────────────────────────────────────────────
+def build_value_judge(registry: "ExtRegistry | None" = None) -> ValueJudge:
+    return PydanticAIValueJudge(registry=registry)
+
 
 def build_claim_extractor() -> ClaimExtractor:
     return PydanticAIClaimExtractor()
@@ -891,7 +899,3 @@ def build_claim_extractor() -> ClaimExtractor:
 
 def build_conflict_resolver() -> ConflictResolver:
     return PydanticAIConflictResolver()
-
-
-def build_subject_judge(registry: "ExtRegistry | None" = None) -> SubjectJudge:
-    return PydanticAISubjectJudge(registry=registry)

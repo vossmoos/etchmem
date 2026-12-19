@@ -26,7 +26,8 @@ from app.schemas import (
     AssociateNode, AssociateResponse, ClaimOut, DossierResponse, EdgeOut,
     EtchListResponse, KnowledgeResponse, EntityOut, EtchOut, ListedEtchOut, Quote, RecallResult,
     ContextResponse, ContextSignalOut, ContextSubjectOut, ForgetResponse, SignalOut,
-    SignalRecordResponse, SubjectConflictOut, SubjectSide, VersionOut,
+    SignalRecordResponse, ValueConflictOut, ValueListResponse, ValueOut, ValueTensionOut,
+    VersionOut,
 )
 from app.stores import C_NEW, ERASED, S_BATCHED, S_EXTRACTED, S_NEW, Etch, Signal, Stores
 from app.worker import Pipeline, TickSummary
@@ -34,6 +35,13 @@ from app.worker import Pipeline, TickSummary
 
 ETCHES_DEFAULT_LIMIT = 500
 ETCHES_MAX_LIMIT = 2000
+
+
+def _get(obj, name: str, default=None):
+    """A field of a stored value weight, kept as a dict or a model."""
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
 
 
 def _as_list(value: str | list[str] | None) -> list[str] | None:
@@ -141,6 +149,7 @@ class MemoryService:
         resolver: ConflictResolver | None = None,
         judge=None,
     ) -> None:
+        self._judge = judge
         self.embedder = embedder or build_embedder()
         self.stores = Stores(settings.data_dir, self.embedder.dim,
                              database_url=settings.database_url or None,
@@ -149,10 +158,10 @@ class MemoryService:
         # (only extract/fold need them).
         self._extractor = extractor
         self._resolver = resolver
-        self._judge = judge
         self._pipeline: Pipeline | None = None
         if extractor is not None and resolver is not None:
-            self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver, judge)
+            self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver,
+                                      judge=judge)
 
     # ── remember ────────────────────────────────────────────────────────────
 
@@ -272,6 +281,9 @@ class MemoryService:
                 scope=h.row.get("scope"), source=h.row.get("source"),
                 details=details, evidence=evidence, values=values,
                 created_at=h.row.get("created_at", 0.0), updated_at=updated_at)
+            if as_of_ts is None and h.row.get("entity_id"):
+                results[h.id].value_conflicts = self._value_conflicts(
+                    h.row["entity_id"], h.row.get("property") or "")
             if h.id in views:
                 _reduce(results[h.id], views[h.id])
 
@@ -288,11 +300,7 @@ class MemoryService:
                     source=h.row.get("source"), scope=h.row.get("scope"),
                     created_at=h.row.get("created_at", 0.0))
 
-        ranked = sorted(results.values(), key=lambda r: r.score, reverse=True)[:top_k]
-        self._attach_conflicts([r for r in ranked if r.origin == "etch"],
-                               {r.id: r.entity_id for r in ranked
-                                if r.origin == "etch" and r.entity_id})
-        return ranked
+        return sorted(results.values(), key=lambda r: r.score, reverse=True)[:top_k]
 
     # ── sleep (manual tick) ──────────────────────────────────────────────────
 
@@ -355,73 +363,119 @@ class MemoryService:
             for item in out:
                 if item.id in views:
                     _reduce(item, views[item.id])
-        self._attach_conflicts(out, {e.id: e.entity_id for e, _ in rows})
+        for (e, _), item in zip(rows, out):
+            item.value_conflicts = self._value_conflicts(e.entity_id, e.property)
         return EtchListResponse(etches=out, count=len(out), total=total,
                                 limit=limit, offset=offset)
 
-    # ── subject conflicts (from consolidation) ───────────────────────────────
+    # ── values compared by meaning ───────────────────────────────────
 
-    def _side(self, entity_id: str, cache: dict) -> SubjectSide | None:
-        if entity_id in cache:
-            return cache[entity_id]
+    def _value_conflicts(self, entity_id: str, prop: str) -> list[ValueConflictOut]:
+        """Contradictions among the values of one belief (none for most)."""
         right = self.stores.right
-        ent = right.get_entity(entity_id)
-        side = None
-        if ent is not None:
-            from app.ext import load_extensions
-            prop = load_extensions().identity_property(ent.type)
-            etches = right.etches_for_entity(ent.id)
-            ident = next((x for x in etches if x.property == prop), None)
-            basis = [ident] if ident else etches
-            sources = sorted({src["source"] for x in basis
-                              for src in (x.evidence or {}).get("sources", [])
-                              if isinstance(src, dict) and src.get("source")}
-                             or {s.strip() for x in basis for s in (x.source or "").split(",")
-                                 if s.strip()})
-            side = SubjectSide(
-                entity_id=ent.id, entity_name=ent.name,
-                meaning=ident.current_value if ident else "",
-                confidence=ident.confidence if ident else None,
-                signals=len({sid for x in basis for sid in x.source_ids}),
-                sources=sources)
-        cache[entity_id] = side
-        return side
+        links = right.value_links_of(entity_id, prop, ("conflict", "conditional"))
+        if not links:
+            return []
+        rows = {r["id"]: r for r in right.values_by_ids(
+            sorted({x for link in links for x in (link["a_id"], link["b_id"])}))}
+        return [ValueConflictOut(kind=link["kind"], a=rows[link["a_id"]]["value"],
+                                 b=rows[link["b_id"]]["value"], condition=link["condition"],
+                                 reason=link["reason"])
+                for link in links if link["a_id"] in rows and link["b_id"] in rows]
 
-    def subject_conflicts(self, entity_ids: list[str]) -> dict[str, list[SubjectConflictOut]]:
-        """entity id → the conflicts and conditions consolidation marked on it."""
-        out: dict[str, list[SubjectConflictOut]] = {}
-        ids = list(dict.fromkeys(entity_ids))
-        if not ids:
-            return out
-        cache: dict = {}
-        wanted = set(ids)
-        for link in self.stores.right.links_for(ids, kinds=["conflict", "conditional"]):
-            for this_id, other_id in ((link["a_id"], link["b_id"]), (link["b_id"], link["a_id"])):
-                if this_id not in wanted:
+    def values(self, *, scope: str | list[str] | None = None,
+               property: str | list[str] | None = None, entity: str | None = None,
+               q: str | None = None, limit: int = 100, offset: int = 0,
+               active_only: bool = True,
+               writers: list[str] | None = None) -> ValueListResponse:
+        """Single values of properties compared by meaning (`match: meaning`).
+
+        Without `q`: every value matching the filters, newest first ("all
+        guideline values in scope X"). With `q`: the values closest in meaning
+        to that text, within the same filters. Each value carries its evidence
+        and the values it contradicts."""
+        left, right = self.stores.left, self.stores.right
+        limit = max(1, min(int(limit), ETCHES_MAX_LIMIT))
+        offset = max(0, int(offset))
+        entity_id = None
+        if entity:
+            found = self._resolve_refs(entity, None, _scopes(scope))
+            if not found:
+                return ValueListResponse(limit=limit, offset=offset)
+            entity_id = found[0].id
+        qvec = self.embedder.embed([q])[0] if q and q.strip() else None
+        rows, total = right.find_values(scope=_scopes(scope), properties=_as_list(property),
+                                        entity_id=entity_id, qvec=qvec, limit=limit,
+                                        offset=offset)
+        allowed = None if writers is None else set(_as_list(writers) or [])
+        sets: dict[tuple[str, str], dict] = {}
+
+        def of(entity_id: str, prop: str) -> dict:
+            key = (entity_id, prop)
+            if key not in sets:
+                by_norm: dict[str, dict] = {}
+                for c in left.claims_for_pair(entity_id, prop):
+                    if c.polarity != "asserted":
+                        continue
+                    b = by_norm.setdefault(c.value_norm, {"signals": set(), "sources": set(),
+                                                         "detail": "", "at": -1.0})
+                    b["signals"].update(c.evidence_signal_ids)
+                    b["sources"].update(c.sources)
+                    if c.detail and c.event_time >= b["at"]:
+                        b["detail"], b["at"] = c.detail, c.event_time
+                etch = right.get_etch(f"{entity_id}::{prop}")
+                weights = {normalize_value(_get(v, "value")): v
+                           for v in (etch.values if etch else [])}
+                links: dict[str, list[dict]] = {}
+                for link in right.value_links_of(entity_id, prop, ("conflict", "conditional")):
+                    links.setdefault(link["a_id"], []).append({**link, "other": link["b_id"]})
+                    links.setdefault(link["b_id"], []).append({**link, "other": link["a_id"]})
+                sets[key] = {"claims": by_norm, "weights": weights, "links": links,
+                             "entity": right.get_entity(entity_id)}
+            return sets[key]
+
+        out: list[ValueOut] = []
+        for row, sim in rows:
+            ctx = of(row["entity_id"], row["property"])
+            ev = ctx["claims"].get(row["value_norm"], {})
+            w = ctx["weights"].get(row["value_norm"])
+            active = bool(w is not None and _get(w, "active", True))
+            if active_only and not active:
+                continue
+            if allowed is not None and not set(ev.get("sources", ())) <= allowed:
+                continue
+            conflicts = []
+            for link in ctx["links"].get(row["id"], []):
+                other = right.get_value(link["other"])
+                if other is None:
                     continue
-                this, other = self._side(this_id, cache), self._side(other_id, cache)
-                if this is None or other is None:
-                    continue
-                out.setdefault(this_id, []).append(SubjectConflictOut(
-                    kind=link["kind"], condition=link["condition"] or "",
-                    reason=link["reason"] or "", this=this, other=other))
-        return out
+                oev = ctx["claims"].get(other["value_norm"], {})
+                conflicts.append(ValueTensionOut(
+                    kind=link["kind"], value=other["value"], detail=oev.get("detail", ""),
+                    signals=len(oev.get("signals", ())), condition=link["condition"],
+                    reason=link["reason"]))
+            ent = ctx["entity"]
+            out.append(ValueOut(
+                id=row["id"], entity_id=row["entity_id"],
+                entity_name=ent.name if ent else row["entity_id"],
+                entity_type=ent.type if ent else None, property=row["property"],
+                scope=row["scope"], value=row["value"], detail=ev.get("detail", ""),
+                active=active, weight=float(_get(w, "weight", 0.0) or 0.0) if w else 0.0,
+                signals=len(ev.get("signals", ())), sources=sorted(ev.get("sources", ())),
+                also_worded=[m["from_text"] for m in right.value_merges(into_ids=[row["id"]])],
+                conflicts=conflicts, similarity=sim, created_at=row["created_at"] or 0.0))
+        return ValueListResponse(values=out, count=len(out), total=total,
+                                 limit=limit, offset=offset)
 
-    def _attach_conflicts(self, beliefs: list, subject_of: dict[str, str]) -> None:
-        found = self.subject_conflicts(list(subject_of.values()))
-        for b in beliefs:
-            b.subject_conflicts = found.get(subject_of.get(b.id, ""), [])
-
-    # ── consolidation ────────────────────────────────────────────────────────
-
-    def consolidate(self, *, scope: str | None = None, entity_type: str | None = None,
-                    dry_run: bool = True, max_clusters: int | None = None) -> dict:
-        """Merge duplicate subjects and mark contradicting ones, for the types
-        declared `consolidate: true`. `dry_run` reports and changes nothing."""
+    def consolidate(self, *, scope: str | list[str] | None = None,
+                    property: str | None = None, dry_run: bool = True,
+                    max_clusters: int | None = None) -> dict:
+        """Fold restatements among values compared by meaning, and mark the ones
+        that contradict. `dry_run` (the default) reports and changes nothing."""
         from app.consolidate import Consolidator
-        pipeline = self._get_pipeline()
-        return Consolidator(pipeline).run(scope=scope or None, entity_type=entity_type or None,
-                                          dry_run=dry_run, max_clusters=max_clusters).to_dict()
+        return Consolidator(self._get_pipeline(), judge=self._judge).run(
+            scope=_scopes(scope), property=property, dry_run=dry_run,
+            max_clusters=max_clusters).to_dict()
 
     # ── know ─────────────────────────────────────────────────────────
 
@@ -476,7 +530,6 @@ class MemoryService:
                 _reduce(out[-1], views[e.id])
         self._attach_quotes(out, as_of_ts, as_of_basis, full=quotes == "full",
                             claim_ids={e.id: e.claim_ids for e in beliefs}, writers=writers)
-        self._attach_conflicts(out, {e.id: e.entity_id for e in beliefs})
         return KnowledgeResponse(
             entity=EntityOut(id=entity.id, name=entity.name, type=entity.type,
                              aliases=entity.aliases, scope=entity.scope),
@@ -540,10 +593,6 @@ class MemoryService:
         limited to `scope` when given."""
         scope = _scopes(scope)
         found = self.stores.right.get_entity(ref)
-        if found is None:
-            # A subject merged into another by consolidation: its id still answers.
-            into = self.stores.right.merged_into(ref)
-            found = self.stores.right.get_entity(into) if into else None
         if found is not None:
             return [found] if _in_scope(found.scope, scope) else []
         from app.ext import load_extensions
@@ -796,29 +845,27 @@ class MemoryService:
         report.claims_deleted = left.delete_claims(sorted(delete_claims))
         report.signals_deleted = left.delete_signals(sorted(doomed))
 
-        # Subjects merged into an affected one by consolidation: their old belief
-        # versions still hold what the erased signals said, and their merge
-        # records may hold the erased wording.
-        merged = self._merged_history({eid for eid, _ in affected_pairs} | subject_ids)
-        for rec in merged:
-            if rec["into_root"] in subject_ids:
-                for etch_id in rec["etch_ids"]:
-                    report.versions_deleted += right.delete_versions(etch_id)
+        # Values compared by meaning: a value no claim states any more leaves the
+        # index, and a wording folded into another value goes with its signals.
+        for m in right.value_merges_citing(sorted(doomed)):
+            remaining = [sid for sid in m["signals"] if sid not in doomed]
+            if remaining:
+                right.set_value_merge_signals(m["from_id"], remaining)
+            else:
+                report.merge_records_deleted += right.delete_value_merges([m["from_id"]])
+        for entity_id, prop in sorted(affected_pairs):
+            if entity_id in subject_ids:
                 continue
-            kept = [v for v in rec["from_values"]
-                    if not set(v.get("signals") or []) & doomed]
-            if len(kept) != len(rec["from_values"]):
-                right.set_merge_values(rec["from_id"], kept)
-                report.merge_records_updated += 1
-            for etch_id in rec["etch_ids"]:
-                prop = etch_id.split("::", 1)[1] if "::" in etch_id else ""
-                if (rec["into_root"], prop) in affected_pairs:
-                    report.versions_redacted += right.redact_versions(etch_id, note)
-        gone = [r["from_id"] for r in merged if r["into_root"] in subject_ids]
-        if gone:
-            right.delete_merges(gone)
-            right.delete_links(gone)
-            report.merge_records_updated += len(gone)
+            held = {c.value_norm for c in left.claims_for_pair(entity_id, prop)
+                    if c.polarity == "asserted"}
+            gone = [r["id"] for r in right.values_of_entity(entity_id)
+                    if r["property"] == prop and r["value_norm"] not in held]
+            report.values_deleted += right.delete_values(gone)
+        for subj in subjects:
+            report.values_deleted += right.delete_values(
+                [r["id"] for r in right.values_of_entity(subj.id)])
+            report.merge_records_deleted += right.delete_value_merges(
+                [m["from_id"] for m in right.value_merges(entity_id=subj.id)])
 
         # Beliefs.
         refold = False
@@ -847,7 +894,6 @@ class MemoryService:
             for e in right.etches_for_entity(subj.id):      # any not reached via claims
                 report.versions_deleted += right.delete_etch(e.id)
                 report.etches_deleted += 1
-            right.delete_links([subj.id])
             right.delete_entity(subj.id)
 
         if refold:
@@ -866,23 +912,6 @@ class MemoryService:
                           report.model_dump(exclude={"erasure_id", "reason"}))
         return report
 
-    def _merged_history(self, entity_ids: set[str]) -> list[dict]:
-        """Every merge record that ends in one of these subjects, however many
-        merges deep, each with `into_root`: the subject it ends in now."""
-        right = self.stores.right
-        out, frontier, root = [], list(entity_ids), {x: x for x in entity_ids}
-        seen: set[str] = set()
-        while frontier:
-            recs = [r for r in right.merges_into(frontier) if r["from_id"] not in seen]
-            frontier = []
-            for r in recs:
-                seen.add(r["from_id"])
-                r["into_root"] = root.get(r["into_id"], r["into_id"])
-                root[r["from_id"]] = r["into_root"]
-                out.append(r)
-                frontier.append(r["from_id"])
-        return out
-
     # ── stats ────────────────────────────────────────────────────────────────
 
     def stats(self) -> dict:
@@ -897,9 +926,10 @@ class MemoryService:
             "etches": self.stores.right.count_etches(),
             "contested": self.stores.right.count_contested(),
             "scopes": left.scopes(),
+            "values": self.stores.right.count_values(),
+            "values_merged": self.stores.right.count_value_merges(),
+            "value_conflicts": self.stores.right.count_value_links(("conflict",)),
             "sources_without_trust": self._sources_without_trust(),
-            "subjects_merged": self.stores.right.count_merges(),
-            "subject_conflicts": self.stores.right.count_links(["conflict"]),
         }
 
     def _sources_without_trust(self) -> list[str]:
@@ -917,7 +947,7 @@ class MemoryService:
             self._extractor = self._extractor or build_claim_extractor()
             self._resolver = self._resolver or build_conflict_resolver()
             self._pipeline = Pipeline(self.stores, self.embedder, self._extractor,
-                                      self._resolver, self._judge)
+                                      self._resolver, judge=self._judge)
         return self._pipeline
 
     @staticmethod

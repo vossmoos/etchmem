@@ -48,29 +48,28 @@ detail is not part of identity; when a label is asserted again the detail with
 the latest event time wins. `label_hint` / `detail_hint` steer the extractor
 for that property. Without `detail: true` nothing changes.
 
+A property may declare `multi: true`: it then holds several values side by
+side (each with its own evidence) instead of one value that wins. And it may
+declare `match: meaning`: a new value is compared BY MEANING with the values
+this subject already holds for the property, and a model decides whether it
+restates one of them or is new. A restatement is recorded as evidence for the
+existing value; values that contradict each other are marked as a conflict.
+
+    properties:
+      - name: guideline
+        multi: true                # many values, none wins
+        match: meaning             # text (default) | meaning
+        detail: true               # short label + full wording
+        # judge_model: openai:...  # optional: model for the same/new judgement
+
+Both are off by default. A source may declare `reinforce_only: true`: on
+`match: meaning` properties its claims may add evidence to a value memory
+already holds, never bring in a new one.
+
 A top-level `sources:` block declares how far each deposit source is believed
 (`name: {trust: 0..1, description}` or `name: 0.9`). Confidence is built from it,
 see README "Confidence". It is declared here, by the domain owner, and never
 accepted from the depositing caller.
-
-Subject reconciliation (opt-in per entity type, all off by default):
-
-    entities:
-      - type: guideline
-        resolve_by: meaning          # name (default) | meaning
-        identity_property: statement
-        consolidate: true            # periodic merge of duplicate subjects
-        consolidate_sim: 0.8         # optional: candidate similarity floor
-        judge_model: ""              # optional: model for the same/new judgement
-
-`resolve_by: meaning` compares a NEW subject's meaning (its name plus the
-claim's value for `identity_property`) with existing subjects of the type in
-the same scope, and lets a model decide "same as one of these, or new". The
-name match still runs first. `consolidate: true` lets the consolidation job
-cluster subjects of the type by meaning, merge confirmed duplicates into one
-canonical subject and mark contradicting subjects. A source may declare
-`reinforce_only: true`: its signals then add evidence to existing subjects
-but never create new ones (for evidence that confirms, such as approvals).
 
 `kind: attribute` is reserved for non-belief annotations (a sidecar that should
 NOT go through conflict resolution). It is parsed and surfaced in the registry
@@ -88,10 +87,12 @@ import yaml
 
 MATCH_EXACT = "exact"
 MATCH_FUZZY = "fuzzy"
-RESOLVE_BY_NAME = "name"
-RESOLVE_BY_MEANING = "meaning"
 
 _IDENT_PUNCT = re.compile(r"[\s_]+")
+
+MATCH_TEXT = "text"
+MATCH_MEANING = "meaning"
+
 
 @dataclass(frozen=True)
 class PropSpec:
@@ -113,6 +114,12 @@ class PropSpec:
     # True when the VALUE is only a short label and the full wording travels in
     # `detail` (see module docstring). Identity stays on the label.
     detail: bool = False
+    # True when the property holds several values side by side, none winning.
+    multi: bool = False
+    # "text" (values are the same when their normalised text is) or "meaning"
+    # (a model decides whether a new value restates one the subject holds).
+    match: str = MATCH_TEXT
+    judge_model: str = ""
     label_hint: str = ""
     detail_hint: str = ""
     domain: str = ""
@@ -134,18 +141,6 @@ class EntitySpec:
     ignore              Drop claims about this subject type entirely. For
                         identifiers that are addressing, not knowledge —
                         ticket numbers, message ids, order references.
-    resolve_by          "name" (default, today's behaviour) or "meaning": a new
-                        subject is compared by meaning with existing subjects of
-                        its type in its scope, and a model decides same or new.
-    identity_property   The property that says what a subject IS (for a
-                        guideline, its `statement`). Its value, with the name,
-                        is the subject's meaning.
-    consolidate         Let the consolidation job merge duplicate subjects of
-                        this type and mark contradicting ones. Default off.
-    consolidate_sim     Per-type floor of meaning similarity for a pair to be
-                        offered to the model (else settings.consolidate_sim).
-    judge_model         Model for same/new and cluster judgements of this type
-                        (else settings.subject_model, else claim_model).
     """
     type: str
     description: str = ""
@@ -154,11 +149,6 @@ class EntitySpec:
     sim_threshold: float | None = None
     ignore: bool = False
     domain: str = ""
-    resolve_by: str = RESOLVE_BY_NAME
-    identity_property: str | None = None
-    consolidate: bool = False
-    consolidate_sim: float | None = None
-    judge_model: str = ""
 
     @property
     def regex(self) -> re.Pattern[str] | None:
@@ -191,8 +181,7 @@ class SourceSpec:
     trust: float
     description: str = ""
     domain: str = ""
-    # Evidence such as approvals ("this draft was fine") may only add weight to
-    # subjects that already exist; it never creates new ones. Default off.
+    # On `match: meaning` properties: add evidence to known values only.
     reinforce_only: bool = False
 
 
@@ -380,6 +369,25 @@ class ExtRegistry:
         spec = self.by_name.get(property)
         return spec.relation if spec else None
 
+    def matches_by_meaning(self, property: str) -> bool:
+        """Are this property's values compared by meaning, not by text?"""
+        spec = self.by_name.get(property)
+        return bool(spec and spec.match == MATCH_MEANING and not spec.relation)
+
+    def meaning_properties(self) -> list[str]:
+        return sorted(s.name for s in self.specs
+                      if s.match == MATCH_MEANING and not s.relation)
+
+    def multi_properties(self) -> set[str]:
+        return {s.name for s in self.specs if s.multi}
+
+    def judge_model(self, property: str) -> str:
+        spec = self.by_name.get(property)
+        return spec.judge_model if spec else ""
+
+    def reinforce_only(self, source: str | None) -> bool:
+        return any(s.name == source and s.reinforce_only for s in self.sources)
+
     def has_detail(self, property: str) -> bool:
         """Does this property carry a full-wording `detail` next to its label?"""
         spec = self.by_name.get(property)
@@ -401,41 +409,6 @@ class ExtRegistry:
         spec = self.entity_spec(entity_type)
         return bool(spec and spec.match == MATCH_EXACT)
 
-    # ── subject reconciliation (opt-in) ─────────────────────────────────────
-
-    def resolves_by_meaning(self, entity_type: str | None) -> bool:
-        spec = self.entity_spec(entity_type)
-        return bool(spec and not spec.ignore and spec.resolve_by == RESOLVE_BY_MEANING)
-
-    def consolidates(self, entity_type: str | None) -> bool:
-        spec = self.entity_spec(entity_type)
-        return bool(spec and not spec.ignore and spec.consolidate)
-
-    def identity_property(self, entity_type: str | None) -> str | None:
-        spec = self.entity_spec(entity_type)
-        return spec.identity_property if spec else None
-
-    def consolidated_types(self) -> list[str]:
-        return [e.type for e in self.entities if self.consolidates(e.type)]
-
-    def reconciles(self) -> bool:
-        """Does any type opt in to meaning resolution or consolidation?"""
-        return any(self.resolves_by_meaning(e.type) or self.consolidates(e.type)
-                   for e in self.entities)
-
-    def consolidate_sim(self, entity_type: str | None, default: float) -> float:
-        spec = self.entity_spec(entity_type)
-        if spec and spec.consolidate_sim is not None:
-            return spec.consolidate_sim
-        return default
-
-    def judge_model(self, entity_type: str | None) -> str:
-        spec = self.entity_spec(entity_type)
-        return spec.judge_model if spec else ""
-
-    def reinforce_only(self, source: str | None) -> bool:
-        return any(s.reinforce_only for s in self.sources if s.name == source)
-
     def sim_threshold(self, entity_type: str | None, default: float) -> float:
         spec = self.entity_spec(entity_type)
         if spec and spec.sim_threshold is not None:
@@ -452,6 +425,10 @@ def _coerce_spec(raw: dict, domain: str) -> PropSpec:
         kind=str(raw.get("kind", "property")).strip().lower(),
         distributive=bool(raw.get("distributive", False)),
         detail=bool(raw.get("detail", False)),
+        multi=bool(raw.get("multi", False)),
+        match=(MATCH_MEANING if str(raw.get("match", "")).strip().lower() == MATCH_MEANING
+               else MATCH_TEXT),
+        judge_model=str(raw.get("judge_model", "") or "").strip(),
         label_hint=str(raw.get("label_hint", "")).strip(),
         detail_hint=str(raw.get("detail_hint", "")).strip(),
         relation=(str(raw["relation"]).strip() if raw.get("relation") else None),
@@ -467,11 +444,6 @@ def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
     if match not in (MATCH_EXACT, MATCH_FUZZY):
         match = MATCH_FUZZY
     pattern = raw.get("identifier_pattern")
-    resolve_by = str(raw.get("resolve_by", RESOLVE_BY_NAME)).strip().lower()
-    if resolve_by not in (RESOLVE_BY_NAME, RESOLVE_BY_MEANING):
-        resolve_by = RESOLVE_BY_NAME
-    ident = raw.get("identity_property")
-    csim = raw.get("consolidate_sim")
     return EntitySpec(
         type=str(raw["type"]).strip(),
         description=str(raw.get("description", "")).strip(),
@@ -480,11 +452,6 @@ def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
         sim_threshold=float(thresh) if thresh is not None else None,
         ignore=bool(raw.get("ignore", False)),
         domain=domain,
-        resolve_by=resolve_by,
-        identity_property=(str(ident).strip() or None) if ident else None,
-        consolidate=bool(raw.get("consolidate", False)),
-        consolidate_sim=float(csim) if csim is not None else None,
-        judge_model=str(raw.get("judge_model") or "").strip(),
     )
 
 
@@ -513,7 +480,9 @@ def load_extensions(path: str | None = None) -> ExtRegistry:
     if path is None:
         from app.config import settings
         path = settings.ext_dir
+    from app.config import settings as _settings
     if not path or not os.path.isdir(path):
+        _settings.ext_multi_values = frozenset()
         return ExtRegistry([], [], [])
 
     props: dict[str, PropSpec] = {}
@@ -538,4 +507,8 @@ def load_extensions(path: str | None = None) -> ExtRegistry:
             sspec = _coerce_source(str(name), raw, domain)
             if sspec is not None:
                 srcs[sspec.name] = sspec
-    return ExtRegistry(list(props.values()), list(ents.values()), list(srcs.values()))
+    reg = ExtRegistry(list(props.values()), list(ents.values()), list(srcs.values()))
+    # The gate reads multi-valued properties from settings: declared ones join
+    # those named in ETCHMEM_MULTI_VALUE_PROPERTIES.
+    _settings.ext_multi_values = frozenset(reg.multi_properties())
+    return reg

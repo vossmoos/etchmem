@@ -513,83 +513,82 @@ as one indexed lookup rather than a text search. And `associate` can walk it.
 
 `relations_resolved` on every `/sleep` counts the edges built.
 
-## Reconciling subjects: duplicates merged, contradictions marked
+## Many values, compared by meaning
 
-The fold reconciles the values of one property on one subject. For subject types
-that opt in, etchmem also reconciles subjects with each other: two subjects that
-say the same thing in other words become one subject with their evidence added
-up, and two subjects that contradict each other ("X" and "not X") are marked as a
-conflict instead of standing side by side unrelated. Off by default; types that
-do not opt in, and every existing client, behave exactly as before.
+Most properties hold one value: a price, a status. Some hold a set, where every
+value stands on its own and none should win: guidelines, good patterns, known
+faults. Two options on a property, both off by default, declare that:
 
 ```yaml
-entities:
-  - type: guideline
-    resolve_by: meaning            # name (default) | meaning
-    identity_property: statement   # the property that says what the subject IS
-    consolidate: true              # periodic merge of duplicates
-    # consolidate_sim: 0.5         # optional per-type candidate floor
-    # judge_model: openai:gpt-5.5  # optional per-type model for the judgements
+properties:
+  - name: guideline
+    multi: true        # many values side by side, none wins
+    match: meaning     # a new value is compared by meaning with the ones held
+    detail: true       # short label + the full wording
+    # judge_model: openai:...   # optional: model for the same/new judgement
 sources:
   approvals:
     trust: 0.5
-    reinforce_only: true           # may add evidence, never create a subject
+    reinforce_only: true   # may add evidence to a known value, never bring a new one
 ```
 
-**At extraction (`resolve_by: meaning`).** The exact and fuzzy name match still
-run first. When they would create a new subject, its meaning (name plus the
-claim's value for `identity_property`) is compared with the nearest subjects of
-its type in its scope (`ETCHMEM_SUBJECT_MEANING_CANDIDATES`, 8), and one small
-model call decides "same as one of these, or new". On "same" the new name
-becomes an alias and the new wording counts as evidence for the existing one.
-Cost: one extra call per new subject of an opted-in type, none otherwise.
+`multi: true` is the declared form of `ETCHMEM_MULTI_VALUE_PROPERTIES`; both
+work. `match: meaning` changes what "the same value" means. Without it two
+values are the same when their normalised text is. With it:
 
-**Consolidation (`consolidate: true`).** A job, per scope and type, in pages:
+1. A value whose text memory already holds is that value. No model call.
+2. Otherwise its wording (label and detail) is embedded and compared with the
+   `ETCHMEM_VALUE_CANDIDATES` (8) nearest values **of the same subject and
+   property**, above a similarity floor (`ETCHMEM_VALUE_SIM`). No candidate, no
+   model call.
+3. One small model call decides: it restates one of them, or it is new. A
+   restatement is written as a claim of the known value, so the signal becomes
+   its evidence and the known wording stays. A new value joins the set.
+4. The same call names the values the new one contradicts. Those are linked
+   `conflict`, or `conditional` with the condition that reconciles them. Both
+   stay, each with its evidence; memory does not pick a winner.
 
-1. embeds each subject's meaning (a stored vector, refreshed when the identity
-   value changes);
-2. finds each subject's nearest subjects by meaning, in the same scope and type;
-3. forms clusters of at most `ETCHMEM_CONSOLIDATE_CLUSTER_MAX` subjects around
-   the best-connected ones;
-4. asks a model, per cluster, which subjects are one, which contradict
-   (`conflict`) and which both hold under a condition (`conditional`, with the
-   condition);
-5. merges each confirmed group into the subject with the most evidence:
-   aliases are united, claims and relations re-pointed, the merged subjects'
-   identity claims become corroboration of the canonical wording, and beliefs
-   are refolded. A merge record keeps which subject went where, when, why and
-   what it said; old belief versions stay under their old ids;
-6. records conflicts and conditions as subject links. Nothing picks a winner.
+The search never leaves one subject and property, so it never crosses scopes
+and stays small however large the memory is. `match: meaning` also works
+without `multi`: a restatement then agrees with the current value instead of
+contesting it.
 
-Then it runs again on the merged subjects, until no new pair is left
-(`ETCHMEM_CONSOLIDATE_MAX_PASSES`). Pairs a model already judged are not asked
-again while their meanings are unchanged, so a second run over unchanged data
-makes no merges and no model calls. It never crosses scopes and never touches a
-type that did not opt in.
+**Reading single values.** A multi-valued belief lists its values in
+`current_value` and `values`; `value_conflicts` on `/v1/etches` and `/v1/recall`
+names the ones that contradict. To work with the values one by one:
 
-Run it on demand, dry run first (the default):
+```bash
+GET /v1/values?scope=acme&property=guideline                 # every value, newest first
+GET /v1/values?scope=acme&property=good_pattern&q=CTO%20of%20a%20bank&limit=5   # closest in meaning
+```
+
+Each value comes with its full wording, `signals` and `sources` (in any
+wording), `weight`, other wordings folded into it (`also_worded`) and the values
+it contradicts (`conflicts`). `entity` narrows to one subject; `writers` applies
+as elsewhere. The same is the MCP tool `values`.
+
+**Values stored earlier.** `POST /v1/admin/consolidate` does the comparison for
+values that were stored before a property declared `match: meaning`, or that
+the first check missed. Per subject and property it searches each value **once**
+for its nearest values, sends small clusters to a model, folds restatements into
+the best-evidenced value (their claims are rewritten to it, the belief is
+refolded, the old wording is kept in a merge record and resolves to the kept
+value from then on) and links contradictions. A checked value is not searched
+again; a new one still meets it.
 
 ```bash
 curl -X POST localhost:8000/v1/admin/consolidate -H 'content-type: application/json' \
-     -d '{"scope": "support", "entity_type": "guideline"}'          # report only
+     -d '{"scope": "acme", "property": "guideline"}'                  # dry run: report only
 curl -X POST localhost:8000/v1/admin/consolidate -H 'content-type: application/json' \
-     -d '{"scope": "support", "entity_type": "guideline", "dry_run": false}'
+     -d '{"scope": "acme", "property": "guideline", "dry_run": false}'
 ```
 
-The response's `text` is the readable report: per scope and type, subjects
-before and after, every merge (canonical wording, merged wordings, why) and every
-conflict. A dry run writes nothing but the meaning index. Or set
-`ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` to run it from the worker.
-
-What clients see: `/v1/etches`, `/v1/entity/{ref}/etches` and `/v1/recall` carry
-`subject_conflicts` on each belief of a conflicting subject: the kind, the
-condition, and both sides with their evidence (signals, sources, confidence), so
-a client chooses by weight. The Explorer shows them. A merged-away name or id
-still resolves to the canonical subject. `/v1/stats` counts `subjects_merged`
-and `subject_conflicts`. `/v1/forget` follows merges: forgetting a signal
-removes its evidence from the canonical subject, refolds it and blanks the old
-versions and merge records that held its wording; forgetting a subject by any of
-its names removes everything merged into it.
+The default is a dry run: it returns what it would keep, fold and link, as JSON
+and as readable `text`, and changes nothing. A run makes at most
+`ETCHMEM_CONSOLIDATE_MAX_CLUSTERS` model calls and continues where the last one
+stopped. `ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` runs it from the worker (0 =
+only on demand). Review a dry run before the first real one: how well a model's
+idea of "the same" matches yours depends on the model and the data.
 
 ## Three ways to ask
 
@@ -804,6 +803,10 @@ POST /v1/forget  {"signal_ids": ["c554…"]}
    signal with the same content is refused afterwards (`status: "erased"`), and
    the tombstones let you re-apply erasures after restoring a backup.
 
+Values compared by meaning follow: a value no claim states any more leaves the
+value index (`values_deleted`), and a wording that was folded into another value
+is deleted with the signals it came from (`merge_records_deleted`).
+
 A name stands for every entity it resolves to, in every scope. Erasure is
 REST-only on purpose; no MCP tool can delete memory.
 
@@ -821,12 +824,13 @@ existing clients).
 | `POST /associate` | What the memory holds for a phrase: matching beliefs, their subjects' facts, and connected nodes. |
 | `GET /entity/{ref}/etches` | **Every** belief about one subject — exhaustive, not ranked. |
 | `GET /etches` | **Every** belief matching filters — `scope`, `property`, `entity_type` (repeat or comma-separate), `status`, `min_confidence`; paged with `limit`/`offset`, `total` counts all matches. Writes nothing to disk. |
+| `GET /values` | Single values of `match: meaning` properties: every one matching `scope` / `property` / `entity`, or with `q` the closest in meaning. Evidence and contradictions per value. |
+| `POST /admin/consolidate` | Fold restated values and mark contradicting ones. Dry run by default. |
 | `GET /etch/{id}/history` | Version timeline of one belief. |
 | `GET /etch/{id}/dossier` | Full provenance: etch + versions + claims + source signals. |
 | `GET /signal/{id}` | What one signal became: status, context, focus, subjects, associations, claims. |
 | `GET /context/{id}` | One conversation: its focus and its signals in order. |
 | `POST /forget` | Erase a subject, source records or signals; returns the erasure report. |
-| `POST /admin/consolidate` | Merge duplicate subjects and mark conflicting ones for types declared `consolidate: true`; `dry_run` (default true) only reports. |
 | `GET /erasures` | Erasure tombstones: id, time, reason, counts. No personal data. |
 | `GET /stats` | Queue depths + counts (signals/claims/entities/etches/contested). |
 | `GET /health` | Liveness + active config (database engine, whether a key is required). Never needs a key. |
@@ -853,7 +857,7 @@ included). Disable the UI with `ETCHMEM_UI_ENABLED=false`.
 ## MCP interface
 
 The same operations are exposed as **MCP tools** — `remember`, `recall`,
-`know`, `etches`, `associate`, `sleep`, `export`, `stats`, `etch_history`, `dossier`, `signal`, `context` — over streamable HTTP at
+`know`, `etches`, `values`, `associate`, `sleep`, `export`, `stats`, `etch_history`, `dossier`, `signal`, `context` — over streamable HTTP at
 `http://localhost:8000/v1/mcp` (also `/mcp`; stateless, JSON responses). One
 process serves both protocols, so Claude Code / Claude Desktop / any MCP client
 can use etchmem as a memory backend directly:
@@ -967,7 +971,16 @@ Via environment / `.env` (see `.env.example`). Highlights:
   under `$ETCHMEM_DATA_DIR/fastembed`.
 - `ETCHMEM_SIGNAL_DEDUP_DISTANCE`, `ETCHMEM_ENTITY_SIM_THRESHOLD` — dedup and
   entity-merge thresholds.
-- `ETCHMEM_MULTI_VALUE_PROPERTIES` — properties that union instead of conflict.
+- `ETCHMEM_MULTI_VALUE_PROPERTIES` — properties that union instead of conflict
+  (or declare `multi: true` on the property in ext/).
+- `ETCHMEM_VALUE_MODEL` — model for the same/new judgement of `match: meaning`
+  values (default: the claim model). `ETCHMEM_VALUE_CANDIDATES` (8),
+  `ETCHMEM_VALUE_SIM` (0.5) — how many nearest values it sees, and the floor.
+- `ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` (0 = on demand),
+  `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS` (2000 model calls per run),
+  `ETCHMEM_CONSOLIDATE_NEIGHBORS`, `ETCHMEM_CONSOLIDATE_CLUSTER_MAX`,
+  `ETCHMEM_CONSOLIDATE_PAGE_SIZE`, `ETCHMEM_CONSOLIDATE_CONCURRENCY` — the
+  value consolidation job.
 - `ETCHMEM_EXT_DIR` — folder of claim-extension YAML files (see above).
 - `ETCHMEM_SOURCE_TRUST_JSON` / `ETCHMEM_TRUST_GAP` — trust-based conflict
   resolution: rank your sources, let policy settle disagreements.
@@ -981,14 +994,6 @@ Via environment / `.env` (see `.env.example`). Highlights:
   top of the conversation focus and what is linked to it.
   `ETCHMEM_EXTRACT_KNOWN_LABELS` (10) — labels per subject and property shown
   to the verify step. `ETCHMEM_VERIFY_CLAIMS` (true).
-- `ETCHMEM_SUBJECT_MODEL` — model for subject judgements (same/new, cluster
-  confirmation); empty = `ETCHMEM_CLAIM_MODEL`. `ETCHMEM_SUBJECT_MEANING_CANDIDATES` (8).
-- `ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` (0 = only on demand),
-  `ETCHMEM_CONSOLIDATE_SIM` (0.5), `ETCHMEM_CONSOLIDATE_NEIGHBORS` (40),
-  `ETCHMEM_CONSOLIDATE_CLUSTER_MAX` (40), `ETCHMEM_CONSOLIDATE_PAGE_SIZE` (200),
-  `ETCHMEM_CONSOLIDATE_MAX_PASSES` (30), `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS`
-  (2000 model calls per run), `ETCHMEM_CONSOLIDATE_CONCURRENCY` (4) — see
-  "Reconciling subjects".
 - `ETCHMEM_CONTEXT_WINDOW_SECONDS` (7200) — how long a channel's focus carries
   over into a new thread.
 - `ETCHMEM_EXTRACT_LLM_BATCH_SIZE` (6) / `ETCHMEM_EXTRACT_CONCURRENCY` (4) —

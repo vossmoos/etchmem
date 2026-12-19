@@ -35,9 +35,9 @@ from app.gate import ROUTE_CONTESTED, route_and_resolve, select_details
 from app.hashing import claim_hash
 from app.stores import (
     C_NEW, C_CONSOLIDATED, S_BATCHED, S_EXTRACTED, S_NEW,
-    Claim, Etch, Stores,
+    Claim, Etch, Stores, pair_sig, value_id,
 )
-from app.text import clamp_text, normalize_entity_name, normalize_value
+from app.text import clamp_text, normalize_entity_name, normalize_value, value_wording
 
 log = logging.getLogger("etchmem.worker")
 
@@ -52,10 +52,11 @@ class TickSummary:
     etches_updated: int = 0
     contested: int = 0
     claims_dropped: int = 0          # subjects declared `ignore: true` in ext/
-    claims_not_reinforcing: int = 0  # new subject from a reinforce-only source
     claims_unsupported: int = 0      # claims the verify step found the signal not to state
     subject_retries: int = 0         # signals re-read after a compound entity_name
     relations_resolved: int = 0      # claim values resolved to an entity (edges)
+    values_matched: int = 0          # values found by meaning to restate a known one
+    claims_not_reinforcing: int = 0  # reinforce-only source, no known value to add to
     reverse_retired: int = 0         # reverse beliefs retired when their fact changed
     # How subjects were identified this tick — see entities.ResolutionStats.
     entities: dict[str, int] = field(default_factory=dict)
@@ -150,14 +151,9 @@ class Pipeline:
         self._resolver = resolver
         from app.ext import load_extensions
         self._registry = load_extensions()
-        # The subject judge is needed only by types that opt in to meaning
-        # resolution or consolidation; it is built on first use.
+        self._entities = EntityResolver(stores.right, embedder, self._registry)
         self._judge = judge
-        self._judge_failed = False
-        self._entities = EntityResolver(stores.right, embedder, self._registry,
-                                        judge=self.subject_judge)
-        # One writer at a time: the worker tick, an on-demand consolidation and
-        # the refold after an erasure all write claims, subjects and beliefs.
+        # One writer at a time: a tick and a consolidation run never interleave.
         self.write_lock = threading.RLock()
 
     @property
@@ -172,17 +168,12 @@ class Pipeline:
     def embedder(self) -> EmbeddingProvider:
         return self._embed
 
-    def subject_judge(self):
-        """The model that decides whether two subjects are one; None when no type
-        opts in, or when it cannot be built (no key): then nothing is matched by
-        meaning and subjects are created as before."""
-        if self._judge is None and not self._judge_failed and self._registry.reconciles():
-            try:
-                from app.agents import build_subject_judge
-                self._judge = build_subject_judge(self._registry)
-            except Exception:
-                log.exception("subject judge unavailable; meaning resolution is off")
-                self._judge_failed = True
+    def value_judge(self):
+        """The model that compares values by meaning; built on first use, and
+        only when a property declares `match: meaning`."""
+        if self._judge is None and self._registry.meaning_properties():
+            from app.agents import build_value_judge
+            self._judge = build_value_judge(self._registry)
         return self._judge
 
     # ── one full tick ──────────────────────────────────────────────────────
@@ -313,28 +304,12 @@ class Pipeline:
 
             touched: list[str] = []
             claims = self._repair_compound_subjects(rep, kept, summary)
-            meanings = self._meanings(claims)
-            # A reinforce-only source (approvals: "this draft was fine") adds
-            # evidence to subjects that exist; it never creates one.
-            create = not all(self._registry.reinforce_only(m.source) for m in members)
-            by_meaning: set[tuple[str, str]] = set()
             for ec in claims:
-                refused = self._entities.stats.not_created
-                matched = self._entities.stats.by_meaning
-                subjects = self._subjects_for(
-                    ec, rep.scope, meaning=meanings.get((ec.entity_name, ec.entity_type)),
-                    create=create)
-                if self._entities.stats.by_meaning > matched:
-                    by_meaning.add((ec.entity_name, ec.entity_type))
-                if subjects and (ec.entity_name, ec.entity_type) in by_meaning:
-                    ec = self._as_canonical(ec, subjects[0])
+                subjects = self._subjects_for(ec, rep.scope)
                 if not subjects:
                     # Ignored subject type, or a name we could not attach a fact
                     # to safely. Unattached beats attached to the wrong thing.
-                    if self._entities.stats.not_created > refused:
-                        summary.claims_not_reinforcing += 1
-                    else:
-                        summary.claims_dropped += 1
+                    summary.claims_dropped += 1
                     continue
                 for entity in subjects:
                     self._write_claim(ec, entity, rep, sources, evidence_ids,
@@ -570,36 +545,7 @@ class Pipeline:
         good = [c for c in claims if not self._compound(c)]
         return good + [c for c in fixed.claims if not self._compound(c)]
 
-    def _as_canonical(self, ec, entity):
-        """A subject found by meaning says the same thing in other words: its
-        identity claim becomes evidence for the existing subject's wording, so the
-        belief gains weight instead of flipping between paraphrases."""
-        prop = self._registry.identity_property(ec.entity_type)
-        if not prop or ec.property != prop:
-            return ec
-        held = [c for c in self._s.left.claims_for_pair(entity.id, prop)
-                if c.polarity == "asserted"]
-        if not held:
-            return ec
-        top = max(held, key=lambda c: (c.corroboration_count, -c.created_at))
-        if normalize_value(ec.value) == top.value_norm:
-            return ec
-        return ec.model_copy(update={"value": top.value, "detail": None})
-
-    def _meanings(self, claims) -> dict[tuple[str, str], str]:
-        """(subject name, type) → what the subject means, for types resolved by
-        meaning: the claim's value (or wording) for the type's identity property."""
-        out: dict[tuple[str, str], str] = {}
-        for ec in claims:
-            if not self._registry.resolves_by_meaning(ec.entity_type):
-                continue
-            prop = self._registry.identity_property(ec.entity_type)
-            if prop and ec.property == prop and ec.polarity == "asserted":
-                out.setdefault((ec.entity_name, ec.entity_type),
-                               (ec.detail or ec.value or "").strip())
-        return out
-
-    def _subjects_for(self, ec, scope, *, meaning: str | None = None, create: bool = True):
+    def _subjects_for(self, ec, scope):
         """The single subject one claim is about, or nothing.
 
         There is no distribution step here by design. Whether a compound name
@@ -611,8 +557,7 @@ class Pipeline:
         """
         if self._compound(ec):
             return []
-        one = self._entities.resolve(ec.entity_name, ec.entity_type, scope,
-                                     meaning=meaning, create=create)
+        one = self._entities.resolve(ec.entity_name, ec.entity_type, scope)
         return [one] if one is not None else []
 
     def _resolve_object(self, ec, scope):
@@ -654,6 +599,12 @@ class Pipeline:
             detail = clamp_text(detail, settings.detail_max_chars) or None
         if obj is not None:
             summary.relations_resolved += 1
+        elif self._registry.matches_by_meaning(ec.property):
+            known = self._known_value(entity, ec, value, detail, rep, sources, summary)
+            if known is None:
+                return
+            value, detail = known
+            value_norm = normalize_value(value)
         cid = claim_hash(entity.id, ec.property, value_norm, ec.polarity)
         claim = Claim(
             id=cid,
@@ -678,6 +629,66 @@ class Pipeline:
         )
         self._s.left.upsert_claim(claim)
         summary.claims_written += 1
+
+    def _known_value(self, entity, ec, value, detail, rep, sources, summary):
+        """A `match: meaning` value: the value memory already holds that this one
+        restates, else the value itself (now known). None = drop the claim.
+
+        Exact text, then a wording merged away earlier, then the nearest values
+        of this subject and property with one model call. Never looks outside
+        the (subject, property), so never outside the scope."""
+        right, prop = self._s.right, ec.property
+        vid = value_id(entity.id, prop, normalize_value(value))
+        if right.get_value(vid) is not None:
+            return value, detail
+        seen: set[str] = set()
+        into = right.value_merged_into(vid)
+        while into and into not in seen:
+            seen.add(into)
+            row = right.get_value(into)
+            if row is not None:
+                summary.values_matched += 1
+                return row["value"], None
+            into = right.value_merged_into(into)
+
+        text = value_wording(value, detail)
+        vec = self._embed.embed([text])[0]
+        near = [(row, sim) for row, sim in right.search_values(
+                    vec, entity_id=entity.id, prop=prop,
+                    top_k=max(1, settings.value_candidates))
+                if sim >= settings.value_sim]
+        verdict = None
+        if near:
+            try:
+                judge = self.value_judge()
+                verdict = _with_retry(lambda: judge.same_value(
+                    prop, text, [row["text"] for row, _ in near]))
+            except Exception:
+                log.exception("value judgement failed; %r is kept as a new value", value)
+        def link(this: dict) -> None:
+            for i, kind, condition, reason in (verdict.contradicts if verdict else ()):
+                other = near[i][0]
+                if other["id"] != this["id"]:
+                    right.upsert_value_link(
+                        this["id"], other["id"], kind, entity_id=entity.id, prop=prop,
+                        scope=rep.scope, condition=condition, reason=reason,
+                        sig=pair_sig(this["text"], other["text"]))
+
+        if verdict is not None and verdict.match is not None:
+            summary.values_matched += 1
+            # The known value's own wording stays; this signal is its evidence.
+            known = near[verdict.match][0]
+            link(known)
+            return known["value"], None
+        if sources and all(self._registry.reinforce_only(s) for s in sources):
+            summary.claims_not_reinforcing += 1
+            return None
+        if ec.polarity != "asserted":
+            return value, detail          # a denial of something never held
+        right.add_value(entity_id=entity.id, prop=prop, scope=rep.scope, value=value,
+                        value_norm=normalize_value(value), text=text, vec=vec)
+        link({"id": vid, "text": text})
+        return value, detail
 
     # ── Stage 3: fold claims → etches ────────────────────────────────────────
 
@@ -870,6 +881,19 @@ class WorkerLoop:
         self._stop = asyncio.Event()
         self._last_consolidation = time.time()
 
+    def _consolidate_due(self) -> bool:
+        every = settings.consolidate_interval_seconds
+        return (every > 0 and time.time() - self._last_consolidation >= every
+                and bool(self._pipeline.registry.meaning_properties()))
+
+    def _consolidate(self) -> None:
+        from app.consolidate import Consolidator
+        self._last_consolidation = time.time()
+        report = Consolidator(self._pipeline).run(dry_run=False)
+        totals = report.to_dict()["totals"]
+        if totals["model_calls"]:
+            log.info("value consolidation: %s", totals)
+
     def start(self) -> None:
         if self._task is None:
             self._stop.clear()
@@ -881,22 +905,8 @@ class WorkerLoop:
             await self._task
             self._task = None
 
-    def _consolidate_due(self) -> bool:
-        every = settings.consolidate_interval_seconds
-        if not every or every <= 0 or not self._pipeline.registry.consolidated_types():
-            return False
-        return time.time() - self._last_consolidation >= every
-
-    def _consolidate(self) -> None:
-        from app.consolidate import Consolidator
-        self._last_consolidation = time.time()
-        report = Consolidator(self._pipeline).run(dry_run=False).to_dict()
-        log.info("subject consolidation: %s", report["totals"])
-
     async def _run(self) -> None:
         log.info("etchmem worker loop started (interval=%ss)", settings.worker_interval_seconds)
-        # The first consolidation waits one interval: a restart is not a reason to run it.
-        self._last_consolidation = time.time()
         while not self._stop.is_set():
             try:
                 await asyncio.to_thread(self._pipeline.run_once)
@@ -906,7 +916,7 @@ class WorkerLoop:
                 try:
                     await asyncio.to_thread(self._consolidate)
                 except Exception:
-                    log.exception("subject consolidation failed")
+                    log.exception("value consolidation failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=settings.worker_interval_seconds)
             except asyncio.TimeoutError:
