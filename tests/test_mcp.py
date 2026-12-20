@@ -4,6 +4,7 @@ functions drive the same service layer as REST. No network, no LLM key.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 
@@ -64,7 +65,7 @@ def test_tools_share_service_with_rest():
                               source="agent-1", scope="sales")
     assert out["stored"] is True and out["status"] == "new"
 
-    tick = mcp_server.sleep()
+    tick = asyncio.run(mcp_server.sleep())
     assert tick["etches_formed"] == 1
 
     st = mcp_server.stats()
@@ -87,3 +88,15 @@ def test_tools_share_service_with_rest():
 
     exp = mcp_server.export()
     assert exp["count"] == 1 and os.path.isdir(exp["export_dir"])
+
+
+def test_mcp_sleep_runs_the_pipeline_off_the_event_loop():
+    """The pipeline makes blocking LLM calls; on the server's loop they fail ("this event loop
+    is already running") and the server stalls until the tick ends."""
+    import inspect
+
+    from app import mcp_server
+
+    fn = getattr(mcp_server.sleep, "fn", mcp_server.sleep)
+    assert inspect.iscoroutinefunction(fn)
+    assert "to_thread" in inspect.getsource(fn)

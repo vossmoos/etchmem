@@ -142,6 +142,12 @@ class Settings(BaseSettings):
     consolidate_max_passes: int = 30
     consolidate_max_clusters: int = 200
     consolidate_concurrency: int = 4
+    # A value the arrival judgement called NEW is normally marked checked, so the
+    # job never looks at it. The arrival judge is strict (one value against its
+    # nearest, "when in doubt, new"); the job's cluster judge sees the group at
+    # once and folds restatements the pair check kept apart. On: such a value
+    # stays unchecked and the job judges it once. Matched values are unaffected.
+    consolidate_recheck_new: bool = False
     ext_multi_values: frozenset = frozenset()
     # Conversations: a signal's context_id (a thread) and context_parent (the channel)
     # come from the client. The resolve step reads the signal in its conversation:
@@ -284,6 +290,7 @@ _ENV_ALIASES = {
     "consolidate_max_passes": "ETCHMEM_CONSOLIDATE_MAX_PASSES",
     "consolidate_max_clusters": "ETCHMEM_CONSOLIDATE_MAX_CLUSTERS",
     "consolidate_concurrency": "ETCHMEM_CONSOLIDATE_CONCURRENCY",
+    "consolidate_recheck_new": "ETCHMEM_CONSOLIDATE_RECHECK_NEW",
     "context_window_seconds": "ETCHMEM_CONTEXT_WINDOW_SECONDS",
     "extract_known_labels": "ETCHMEM_EXTRACT_KNOWN_LABELS",
     "resolve_model": "ETCHMEM_RESOLVE_MODEL",

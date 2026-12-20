@@ -688,9 +688,10 @@ class Pipeline:
         right.add_value(entity_id=entity.id, prop=prop, scope=rep.scope, value=value,
                         value_norm=normalize_value(value), text=text, vec=vec)
         link({"id": vid, "text": text})
-        if not near or verdict is not None:
+        if not near or (verdict is not None and not settings.consolidate_recheck_new):
             # Already compared with its neighbours here: the consolidation job
-            # does not judge it again. A failed judgement leaves it for the job.
+            # does not judge it again. A failed judgement leaves it for the job,
+            # and so does a NEW verdict when consolidate_recheck_new is on.
             right.mark_values_checked([vid])
         return value, detail
 
