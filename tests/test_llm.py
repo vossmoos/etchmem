@@ -54,9 +54,19 @@ def test_a_stream_passes_through():
     assert response.text == "data: hi\n\n"
 
 
-def test_the_switch_is_off_by_default_and_other_providers_stay_strings(monkeypatch):
+def test_other_providers_stay_strings_and_openai_gets_one_pool_per_loop(monkeypatch):
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+
+    from app.llm import LoopLocalTransport
+
     monkeypatch.setattr(settings, "relax_chat_metadata", False)
-    assert model_for("openai:gpt-5-mini") == "openai:gpt-5-mini"
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    model = model_for("openai:gpt-5-mini")
+    # The same Responses API model Pydantic AI builds for the string, with a pool per loop.
+    assert isinstance(model, OpenAIResponsesModel) and model.model_name == "gpt-5-mini"
+    assert isinstance(model.client._client._transport, LoopLocalTransport)
+    assert model_for("mistral:mistral-small-2603") == "mistral:mistral-small-2603"
     monkeypatch.setattr(settings, "relax_chat_metadata", True)
     assert model_for("mistral:mistral-small-2603") == "mistral:mistral-small-2603"
     assert model_for("") == ""
@@ -75,3 +85,15 @@ def test_with_the_switch_an_openai_model_reads_a_gateway_reply(monkeypatch):
     model = OpenAIChatModel("kimi-k3", provider=OpenAIProvider(
         base_url="https://gw.example/v1", api_key="k", http_client=_client(_KIMCHI)))
     assert asyncio.run(Agent(model).run("hi")).output == "Hello there"
+
+
+def test_the_value_judge_reasoning_effort_reaches_openai_models_only(monkeypatch):
+    from app.agents import judge_settings
+
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 90)
+    monkeypatch.setattr(settings, "value_reasoning_effort", "")
+    assert judge_settings("openai:gpt-5-mini") == {"timeout": 90.0}
+    monkeypatch.setattr(settings, "value_reasoning_effort", "Minimal")
+    assert judge_settings("openai:gpt-5-mini") == {"timeout": 90.0,
+                                                      "openai_reasoning_effort": "minimal"}
+    assert judge_settings("mistral:mistral-small-2603") == {"timeout": 90.0}
