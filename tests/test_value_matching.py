@@ -531,3 +531,18 @@ def test_endpoints(svc):
     etches = client.get("/v1/etches", params={"scope": "shop"}).json()
     assert all("value_conflicts" in e for e in etches["etches"])
     assert client.get("/v1/stats").json()["values_merged"] == 2
+
+
+def test_the_same_text_in_two_scopes_is_never_one_signal(svc):
+    """Signals of two scopes queued in the same tick are grouped per scope: one scope's signal
+    never becomes evidence for a claim filed under the other."""
+    # Near-identical, not identical: identical text from one writer is one signal already at
+    # deposit, so the batch pass's grouping is what this checks.
+    a = svc.remember(f"store/shop|guideline|{A}", "crm", "scope-a", extract_mode="deferred")[0]
+    b = svc.remember(f"store/shop|guideline|{A} days", "crm", "scope-b",
+                     extract_mode="deferred")[0]
+    assert a != b
+    svc.sleep()
+    left = svc.stores.left
+    assert left.get_signal(a).canonical_id == a and left.get_signal(b).canonical_id == b
+    assert list(held(svc, "scope-a")) == [A] and list(held(svc, "scope-b")) == [f"{A} days"]

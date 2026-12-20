@@ -976,6 +976,7 @@ Via environment / `.env` (see `.env.example`). Highlights:
 - `ETCHMEM_VALUE_MODEL` — model for the same/new judgement of `match: meaning`
   values (default: the claim model). `ETCHMEM_VALUE_CANDIDATES` (8),
   `ETCHMEM_VALUE_SIM` (0.5) — how many nearest values it sees, and the floor.
+- `ETCHMEM_VALUE_REASONING_EFFORT` — reasoning effort of that judge for `openai:` models (`minimal`, `low`, ...; empty = the model's default). A reasoning model at its default can stall on a judgement until the request timeout.
 - `ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` (0 = on demand),
   `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS` (200 model calls per run),
   `ETCHMEM_CONSOLIDATE_NEIGHBORS`, `ETCHMEM_CONSOLIDATE_CLUSTER_MAX`,

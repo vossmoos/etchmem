@@ -133,6 +133,11 @@ class Settings(BaseSettings):
     # contradictions marked. A value is searched once, and again only when it
     # changes. `consolidate_max_clusters` bounds the model calls of one run.
     value_model: str = ""
+    # Reasoning effort of the value judge (same/new on arrival, clusters in consolidation), for
+    # OpenAI-compatible models: "" leaves the model's default. A reasoning model at its default
+    # can stall on a short judgement until the request timeout; a low effort such as "minimal"
+    # keeps these yes/no calls fast.
+    value_reasoning_effort: str = ""
     value_candidates: int = 8
     value_sim: float = 0.5
     consolidate_interval_seconds: float = 0.0
@@ -281,6 +286,7 @@ _ENV_ALIASES = {
     "trust_same_odds_ratio": "ETCHMEM_TRUST_SAME_ODDS_RATIO",
     "subject_candidates": "ETCHMEM_SUBJECT_CANDIDATES",
     "value_model": "ETCHMEM_VALUE_MODEL",
+    "value_reasoning_effort": "ETCHMEM_VALUE_REASONING_EFFORT",
     "value_candidates": "ETCHMEM_VALUE_CANDIDATES",
     "value_sim": "ETCHMEM_VALUE_SIM",
     "consolidate_interval_seconds": "ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS",

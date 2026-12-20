@@ -11,11 +11,15 @@ never wrapped.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import threading
+import weakref
 
 import httpx
+import httpx2
 
 from app.config import settings
 
@@ -51,26 +55,88 @@ class RelaxChatMetadata(httpx.AsyncBaseTransport):
                               extensions=response.extensions)
 
 
-def model_for(spec: str):
-    """The argument for ``Agent(...)``: the string itself, or a relaxed OpenAI model."""
-    spec = (spec or "").strip()
-    provider, sep, name = spec.partition(":")
-    if not (settings.relax_chat_metadata and sep and provider == "openai" and name):
-        return spec
-    from pydantic_ai.models import get_user_agent
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openai import OpenAIProvider
+class _LoopLocal:
+    """One connection pool per event loop, behind one client.
 
-    # Same timeouts and User-Agent as Pydantic AI's own client. Identity encoding
-    # because this transport rewrites the JSON body. base_url None keeps
-    # OPENAI_BASE_URL (or api.openai.com). A missing key must not stop startup.
+    etchmem calls its models from several threads (the extraction pool, the worker's
+    ``to_thread`` ticks, consolidation), and each thread runs its own loop. A pooled connection
+    belongs to the loop that opened it: reused from another loop, the call fails ("bound to a
+    different event loop") or waits until the request timeout. A loop's pool goes away with the
+    loop."""
+
+    def __init__(self, factory) -> None:
+        self._factory = factory
+        self._pools: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._lock = threading.Lock()
+
+    def _pool(self):
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            pool = self._pools.get(loop)
+            if pool is None:
+                pool = self._pools[loop] = self._factory()
+            return pool
+
+    async def handle_async_request(self, request):
+        return await self._pool().handle_async_request(request)
+
+    async def aclose(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._lock:
+            pool = self._pools.pop(loop, None)
+        if pool is not None:
+            await pool.aclose()
+
+
+class LoopLocalTransport(_LoopLocal, httpx2.AsyncBaseTransport):
+    """:class:`_LoopLocal` for the ``httpx2`` clients the OpenAI SDK uses."""
+
+
+class _LegacyLoopLocalTransport(_LoopLocal, httpx.AsyncBaseTransport):
+    """:class:`_LoopLocal` for the legacy ``httpx`` client of ``ETCHMEM_RELAX_CHAT_METADATA``."""
+
+
+def _api_key() -> str:
+    # A missing key must not stop startup.
     key = (os.environ.get("OPENAI_API_KEY") or "").strip()
     if not key:
         logger.error("OPENAI_API_KEY is not set: openai models will refuse every call.")
         key = "missing-OPENAI_API_KEY"
-    client = httpx.AsyncClient(
-        transport=RelaxChatMetadata(),
-        timeout=httpx.Timeout(600.0, connect=5.0),
-        headers={"User-Agent": get_user_agent(), "Accept-Encoding": "identity"},
+    return key
+
+
+def model_for(spec: str):
+    """The argument for ``Agent(...)``: the string itself, or a relaxed OpenAI model."""
+    spec = (spec or "").strip()
+    provider, sep, name = spec.partition(":")
+    if not (sep and provider == "openai" and name):
+        return spec
+    from pydantic_ai.models import get_user_agent
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    if settings.relax_chat_metadata:
+        from pydantic_ai.models.openai import OpenAIChatModel
+
+        # Same timeouts and User-Agent as Pydantic AI's own client. Identity encoding
+        # because this transport rewrites the JSON body. base_url None keeps
+        # OPENAI_BASE_URL (or api.openai.com).
+        client = httpx.AsyncClient(
+            transport=RelaxChatMetadata(_LegacyLoopLocalTransport(httpx.AsyncHTTPTransport)),
+            timeout=httpx.Timeout(600.0, connect=5.0),
+            headers={"User-Agent": get_user_agent(), "Accept-Encoding": "identity"},
+        )
+        return OpenAIChatModel(name, provider=OpenAIProvider(api_key=_api_key(), http_client=client))
+
+    # What Pydantic AI builds for "openai:<name>" (the Responses API), with one connection pool
+    # per event loop instead of one shared by every thread.
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+
+    client = httpx2.AsyncClient(
+        transport=LoopLocalTransport(httpx2.AsyncHTTPTransport),
+        timeout=httpx2.Timeout(600.0, connect=5.0),
+        headers={"User-Agent": get_user_agent()},
     )
-    return OpenAIChatModel(name, provider=OpenAIProvider(api_key=key, http_client=client))
+    return OpenAIResponsesModel(name, provider=OpenAIProvider(api_key=_api_key(), http_client=client))

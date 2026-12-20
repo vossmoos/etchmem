@@ -193,8 +193,15 @@ class Pipeline:
         new = self._s.left.signals_by_status(S_NEW)
         if not new:
             return
-        for group in group_duplicates(new, settings.signal_dedup_distance,
-                                      settings.dedup_max_time_gap_seconds):
+        # Never across scopes: a signal of one scope must not become evidence for a claim filed
+        # under another.
+        by_scope: dict[str, list] = {}
+        for sig in new:
+            by_scope.setdefault(sig.scope or "", []).append(sig)
+        groups = [g for sigs in by_scope.values()
+                  for g in group_duplicates(sigs, settings.signal_dedup_distance,
+                                            settings.dedup_max_time_gap_seconds)]
+        for group in groups:
             # Earliest event, not earliest insertion: in a backfill the load
             # order says nothing about which record came first.
             canonical = min(group, key=lambda s: (s.event_at, s.created_at))

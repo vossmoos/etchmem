@@ -33,6 +33,16 @@ def model_settings() -> dict | None:
     return {"timeout": float(timeout)} if timeout and timeout > 0 else None
 
 
+def judge_settings(model: str) -> dict | None:
+    """:func:`model_settings` plus the value judge's reasoning effort
+    (ETCHMEM_VALUE_REASONING_EFFORT), for an ``openai:`` model only."""
+    out = dict(model_settings() or {})
+    effort = (settings.value_reasoning_effort or "").strip().lower()
+    if effort and str(model).startswith("openai:"):
+        out["openai_reasoning_effort"] = effort
+    return out or None
+
+
 # ── Stage 2: claim extraction ────────────────────────────────────────────────
 
 class ExtractedClaim(BaseModel):
@@ -856,7 +866,7 @@ class PydanticAIValueJudge(ValueJudge):
             output, system = ((SameValueVerdict, _SAME_VALUE_SYSTEM) if kind == "same"
                               else (ClusterVerdict, _CLUSTER_SYSTEM))
             self._agents[key] = Agent(model_for(model), output_type=output,
-                                      system_prompt=system, model_settings=model_settings())
+                                      system_prompt=system, model_settings=judge_settings(model))
         return self._agents[key]
 
     def same_value(self, prop, new, candidates):
