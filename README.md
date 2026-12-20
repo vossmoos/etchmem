@@ -977,7 +977,7 @@ Via environment / `.env` (see `.env.example`). Highlights:
   values (default: the claim model). `ETCHMEM_VALUE_CANDIDATES` (8),
   `ETCHMEM_VALUE_SIM` (0.5) — how many nearest values it sees, and the floor.
 - `ETCHMEM_CONSOLIDATE_INTERVAL_SECONDS` (0 = on demand),
-  `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS` (2000 model calls per run),
+  `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS` (200 model calls per run),
   `ETCHMEM_CONSOLIDATE_NEIGHBORS`, `ETCHMEM_CONSOLIDATE_CLUSTER_MAX`,
   `ETCHMEM_CONSOLIDATE_PAGE_SIZE`, `ETCHMEM_CONSOLIDATE_CONCURRENCY` — the
   value consolidation job.

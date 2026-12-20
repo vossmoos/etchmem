@@ -326,7 +326,14 @@ def _backlog(svc, scope="shop"):
     ids = [put(svc, f"store/shop|guideline|{v}{tag}", scope=scope) for v in (A, B, C, OTHER)]
     svc.judge.match_on_arrival = True
     svc.judge.same_calls.clear()
+    _unchecked(svc, scope)
     return ids
+
+
+def _unchecked(svc, scope="shop"):
+    """As if no value of the set was compared on arrival."""
+    svc.stores.right.mark_values_checked(
+        [v.id for v in svc.values(scope=scope, property="guideline").values], False)
 
 
 def test_dry_run_reports_and_changes_nothing(svc):
@@ -379,10 +386,32 @@ def test_consolidation_is_idempotent_and_searches_a_value_once(svc):
     # Only a new value is searched; it still meets the checked ones.
     svc.judge.match_on_arrival = False
     put(svc, "store/shop|guideline|k2: free shipping from 50 euros")
+    (new,) = [v.id for v in held(svc).values() if "from 50" in v.value]
+    right.mark_values_checked([new], False)
     searches.clear()
     again = svc.consolidate(scope="shop", dry_run=False)
     assert len(searches) == 1 and again["totals"]["values_merged_away"] == 1
     assert len(held(svc)) == 2
+
+
+def test_values_judged_on_arrival_are_not_judged_again(svc):
+    put(svc, f"store/shop|guideline|{A}")
+    put(svc, f"store/shop|guideline|{OTHER}")
+    put(svc, f"store/shop|guideline|{B}")           # matched: no new value
+    report = svc.consolidate(scope="shop", dry_run=False)
+    assert report["totals"]["model_calls"] == 0 and not svc.judge.cluster_calls
+    assert sorted(held(svc)) == [A, OTHER]
+
+
+def test_value_whose_arrival_judgement_failed_is_left_for_the_job(svc):
+    def boom(*a, **k):
+        raise RuntimeError("model down")
+    put(svc, f"store/shop|guideline|{A}")
+    ok, svc.judge.same_value = svc.judge.same_value, boom
+    put(svc, f"store/shop|guideline|{B}")
+    svc.judge.same_value = ok
+    report = svc.consolidate(scope="shop", dry_run=False)
+    assert report["totals"]["model_calls"] == 1 and len(held(svc)) == 1
 
 
 def test_consolidation_indexes_values_stored_before_the_option(svc):
@@ -421,6 +450,7 @@ def test_consolidation_marks_conflicts_and_does_not_ask_again(svc):
     put(svc, f"store/shop|guideline|{yes}")
     put(svc, "store/shop|guideline|k3: Saturday delivery is available")
     put(svc, f"store/shop|guideline|{no}")
+    _unchecked(svc)
     report = svc.consolidate(scope="shop", dry_run=False)
     assert report["totals"]["conflicts"] == 1 and report["totals"]["merges"] == 1
     vals = held(svc)

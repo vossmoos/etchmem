@@ -688,6 +688,10 @@ class Pipeline:
         right.add_value(entity_id=entity.id, prop=prop, scope=rep.scope, value=value,
                         value_norm=normalize_value(value), text=text, vec=vec)
         link({"id": vid, "text": text})
+        if not near or verdict is not None:
+            # Already compared with its neighbours here: the consolidation job
+            # does not judge it again. A failed judgement leaves it for the job.
+            right.mark_values_checked([vid])
         return value, detail
 
     # ── Stage 3: fold claims → etches ────────────────────────────────────────

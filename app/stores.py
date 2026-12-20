@@ -1257,8 +1257,8 @@ class RightStore:
 
     def add_value(self, *, entity_id: str, prop: str, scope: str | None, value: str,
                   value_norm: str, text: str, vec) -> str:
-        """Index a value (once). A new row is not `checked`: the consolidation
-        job has not compared it with its neighbours yet."""
+        """Index a value (once). A new row is not `checked`: nothing has compared
+        it with its neighbours yet. The caller marks it once that is done."""
         vid = value_id(entity_id, prop, value_norm)
         with self._lock:
             if self._x("SELECT 1 FROM value_index WHERE id = ?", [vid]).fetchone() is None:

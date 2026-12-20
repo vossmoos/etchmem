@@ -140,7 +140,7 @@ class Settings(BaseSettings):
     consolidate_cluster_max: int = 40
     consolidate_page_size: int = 200
     consolidate_max_passes: int = 30
-    consolidate_max_clusters: int = 2000
+    consolidate_max_clusters: int = 200
     consolidate_concurrency: int = 4
     ext_multi_values: frozenset = frozenset()
     # Conversations: a signal's context_id (a thread) and context_parent (the channel)
