@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from app.db import Db, connect
+from app.hashing import content_hash
 
 # Signal status lifecycle (the in-process "queue" contract).
 S_NEW = "new"
@@ -186,6 +187,16 @@ def _in(column: str, values: Sequence[Any]) -> tuple[str, list[Any]]:
     if not values:
         return "1 = 0", []
     return f"{column} IN ({', '.join('?' * len(values))})", list(values)
+
+
+def value_id(entity_id: str, prop: str, value_norm: str) -> str:
+    """Identity of one value of one (subject, property)."""
+    return content_hash(f"{entity_id}\x00{prop}\x00{value_norm}")
+
+
+def pair_sig(a_text: str, b_text: str) -> str:
+    """Fingerprint of two wordings that were judged against each other."""
+    return content_hash("\x00".join(sorted((a_text or "", b_text or ""))))[:16]
 
 
 def scope_clause(column: str, scope: str | Sequence[str] | None) -> tuple[str | None, list[Any]]:
@@ -434,6 +445,24 @@ class LeftStore:
                    FROM claims WHERE entity_id = ? AND property = ?""",
                 [entity_id, prop]).fetchall()
         return [self._row_to_claim(r) for r in rows]
+
+    def pairs_for_properties(self, properties: Sequence[str],
+                             scope: str | Sequence[str] | None = None,
+                             ) -> list[tuple[str, str, int]]:
+        """(entity_id, property, distinct values) holding claims of these properties."""
+        if not properties:
+            return []
+        clause, params = _in("property", list(properties))
+        sc, sp = scope_clause("scope", scope)
+        if sc:
+            clause += f" AND {sc}"; params.extend(sp)
+        with self._lock:
+            rows = self._x(
+                f"""SELECT entity_id, property, count(DISTINCT value_norm) FROM claims
+                    WHERE {clause} AND value_entity_id IS NULL AND polarity = 'asserted'
+                    GROUP BY entity_id, property ORDER BY entity_id, property""",
+                params).fetchall()
+        return [(r[0], r[1], int(r[2])) for r in rows]
 
     def claims_by_ids(self, ids: list[str]) -> list[Claim]:
         if not ids:
@@ -714,8 +743,55 @@ class RightStore:
                     signal_ids  VARCHAR,
                     report      VARCHAR
                 )""")
+            self._x("""
+                CREATE TABLE IF NOT EXISTS value_index (
+                    id          VARCHAR PRIMARY KEY,
+                    entity_id   VARCHAR,
+                    property    VARCHAR,
+                    scope       VARCHAR,
+                    value       VARCHAR,
+                    value_norm  VARCHAR,
+                    text        VARCHAR,
+                    checked     {DOUBLE},
+                    created_at  {DOUBLE},
+                    embedding   {VECTOR}
+                )""")
+            self._x("""
+                CREATE TABLE IF NOT EXISTS value_links (
+                    a_id        VARCHAR,
+                    b_id        VARCHAR,
+                    entity_id   VARCHAR,
+                    property    VARCHAR,
+                    scope       VARCHAR,
+                    kind        VARCHAR,
+                    condition   VARCHAR,
+                    reason      VARCHAR,
+                    sig         VARCHAR,
+                    run_id      VARCHAR,
+                    created_at  {DOUBLE},
+                    PRIMARY KEY (a_id, b_id)
+                )""")
+            self._x("""
+                CREATE TABLE IF NOT EXISTS value_merges (
+                    from_id     VARCHAR PRIMARY KEY,
+                    into_id     VARCHAR,
+                    entity_id   VARCHAR,
+                    property    VARCHAR,
+                    scope       VARCHAR,
+                    from_value  VARCHAR,
+                    from_norm   VARCHAR,
+                    from_text   VARCHAR,
+                    signals     VARCHAR,
+                    reason      VARCHAR,
+                    run_id      VARCHAR,
+                    merged_at   {DOUBLE}
+                )""")
             self._migrate()
             for sql in (
+                "CREATE INDEX IF NOT EXISTS value_index_set_idx ON value_index (entity_id, property)",
+                "CREATE INDEX IF NOT EXISTS value_index_scope_idx ON value_index (scope, property)",
+                "CREATE INDEX IF NOT EXISTS value_links_b_idx ON value_links (b_id)",
+                "CREATE INDEX IF NOT EXISTS value_merges_into_idx ON value_merges (into_id)",
                 "CREATE INDEX IF NOT EXISTS etches_entity_idx ON etches (entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_value_entity_idx ON etches (value_entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_scope_idx ON etches (scope)",
@@ -725,6 +801,8 @@ class RightStore:
             self._db.check_vector_dim("etches", "embedding")
             self._db.vector_index("entities", "embedding")
             self._db.vector_index("etches", "embedding")
+            self._db.check_vector_dim("value_index", "embedding")
+            self._db.vector_index("value_index", "embedding")
 
     # ── entities ─────────────────────────────────────────────────────────
 
@@ -1161,6 +1239,295 @@ class RightStore:
                     source_ids=_u(r[12], []), created_at=r[13], updated_at=r[14],
                     embedding=_vec(r[15]), value_entity_id=r[16], details=_u(r[17], []),
                     evidence=_u(r[18], {}), values=_u(r[19], []))
+
+
+    # ── values compared by meaning ──────────────────────────────────────────
+    # One row per value a subject holds for a `match: meaning` property, with
+    # the embedding of its wording. A search never leaves one (subject,
+    # property) when matching, so it cannot cross scopes.
+
+    _VALUE_COLS = ("id, entity_id, property, scope, value, value_norm, text, checked, "
+                   "created_at")
+
+    @staticmethod
+    def _row_to_value(r) -> dict:
+        return {"id": r[0], "entity_id": r[1], "property": r[2], "scope": r[3],
+                "value": r[4], "value_norm": r[5], "text": r[6], "checked": r[7],
+                "created_at": r[8]}
+
+    def add_value(self, *, entity_id: str, prop: str, scope: str | None, value: str,
+                  value_norm: str, text: str, vec) -> str:
+        """Index a value (once). A new row is not `checked`: nothing has compared
+        it with its neighbours yet. The caller marks it once that is done."""
+        vid = value_id(entity_id, prop, value_norm)
+        with self._lock:
+            if self._x("SELECT 1 FROM value_index WHERE id = ?", [vid]).fetchone() is None:
+                self._x(
+                    f"""INSERT INTO value_index ({self._VALUE_COLS}, embedding)
+                        VALUES (?,?,?,?,?,?,?,NULL,?,{{VEC}})""",
+                    [vid, entity_id, prop, scope, value, value_norm, text, time.time(),
+                     self._db.vec(vec)])
+        return vid
+
+    def get_value(self, vid: str) -> dict | None:
+        with self._lock:
+            r = self._x(f"SELECT {self._VALUE_COLS} FROM value_index WHERE id = ?",
+                        [vid]).fetchone()
+        return self._row_to_value(r) if r else None
+
+    def values_by_ids(self, ids: Sequence[str]) -> list[dict]:
+        if not ids:
+            return []
+        clause, params = _in("id", list(ids))
+        with self._lock:
+            rows = self._x(f"SELECT {self._VALUE_COLS} FROM value_index WHERE {clause}",
+                           params).fetchall()
+        return [self._row_to_value(r) for r in rows]
+
+    def search_values(self, qvec, *, entity_id: str, prop: str,
+                      top_k: int = 8) -> list[tuple[dict, float]]:
+        """Values of ONE subject and property nearest to a wording."""
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {self._VALUE_COLS}, {{DIST:embedding}} AS dist FROM value_index
+                    WHERE embedding IS NOT NULL AND entity_id = ? AND property = ?
+                    ORDER BY dist LIMIT ?""",
+                [self._db.vec(qvec), entity_id, prop, top_k]).fetchall()
+        return [(self._row_to_value(r), 1.0 - float(r[9])) for r in rows]
+
+    def find_values(self, *, scope: str | Sequence[str] | None = None,
+                    properties: list[str] | None = None, entity_id: str | None = None,
+                    qvec=None, limit: int = 100, offset: int = 0,
+                    ) -> tuple[list[tuple[dict, float | None]], int]:
+        """Values matching plain filters: nearest to `qvec` first when given,
+        else newest first. Returns one page and the total match count."""
+        clauses, params = ["1 = 1"], []
+        sc, sp = scope_clause("scope", scope)
+        if sc:
+            clauses.append(sc); params.extend(sp)
+        if properties:
+            c, p = _in("property", properties)
+            clauses.append(c); params.extend(p)
+        if entity_id:
+            clauses.append("entity_id = ?"); params.append(entity_id)
+        where = " AND ".join(clauses)
+        with self._lock:
+            total = int(self._x(f"SELECT count(*) FROM value_index WHERE {where}",
+                                params).fetchone()[0])
+            if qvec is None:
+                rows = self._x(
+                    f"""SELECT {self._VALUE_COLS}, NULL FROM value_index WHERE {where}
+                        ORDER BY created_at DESC, id LIMIT ? OFFSET ?""",
+                    [*params, limit, offset]).fetchall()
+            else:
+                rows = self._x(
+                    f"""SELECT {self._VALUE_COLS}, {{DIST:embedding}} AS dist
+                        FROM value_index WHERE embedding IS NOT NULL AND {where}
+                        ORDER BY dist LIMIT ? OFFSET ?""",
+                    [self._db.vec(qvec), *params, limit, offset]).fetchall()
+        return [(self._row_to_value(r), None if r[9] is None else 1.0 - float(r[9]))
+                for r in rows], total
+
+    def values_page(self, entity_id: str, prop: str, *, after: str = "", limit: int = 200,
+                    due_only: bool = False) -> list[tuple[dict, list[float] | None]]:
+        """One page of a (subject, property)'s values, by id (keyset paging)."""
+        due = "AND checked IS NULL" if due_only else ""
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {self._VALUE_COLS}, embedding FROM value_index
+                    WHERE entity_id = ? AND property = ? AND id > ? {due}
+                    ORDER BY id LIMIT ?""", [entity_id, prop, after, limit]).fetchall()
+        return [(self._row_to_value(r), _vec(r[9])) for r in rows]
+
+    def value_sets(self, properties: Sequence[str],
+                   scope: str | Sequence[str] | None = None, *,
+                   due_only: bool = False) -> list[tuple[str, str, str | None, int]]:
+        """(entity_id, property, scope, values) for every set of two or more
+        values; with `due_only`, only sets holding a value not yet checked."""
+        if not properties:
+            return []
+        clause, params = _in("property", list(properties))
+        sc, sp = scope_clause("scope", scope)
+        if sc:
+            clause += f" AND {sc}"; params.extend(sp)
+        having = "HAVING count(*) > 1" + (" AND count(*) > count(checked)" if due_only else "")
+        with self._lock:
+            rows = self._x(
+                f"""SELECT entity_id, property, max(scope), count(*) FROM value_index
+                    WHERE {clause} GROUP BY entity_id, property {having}
+                    ORDER BY entity_id, property""", params).fetchall()
+        return [(r[0], r[1], r[2], int(r[3])) for r in rows]
+
+    def mark_values_checked(self, ids: Sequence[str], checked: bool = True) -> None:
+        if not ids:
+            return
+        clause, params = _in("id", list(ids))
+        with self._lock:
+            self._x(f"UPDATE value_index SET checked = ? WHERE {clause}",
+                    [time.time() if checked else None, *params])
+
+    def delete_values(self, ids: Sequence[str]) -> int:
+        """Drop values from the index, with the links that name them."""
+        if not ids:
+            return 0
+        ids = list(ids)
+        clause, params = _in("id", ids)
+        ca, pa = _in("a_id", ids)
+        cb, pb = _in("b_id", ids)
+        with self._lock:
+            n = int(self._x(f"SELECT count(*) FROM value_index WHERE {clause}",
+                            params).fetchone()[0])
+            self._x(f"DELETE FROM value_index WHERE {clause}", params)
+            self._x(f"DELETE FROM value_links WHERE {ca} OR {cb}", [*pa, *pb])
+        return n
+
+    def count_values_of(self, entity_id: str, prop: str) -> int:
+        with self._lock:
+            return int(self._x(
+                "SELECT count(*) FROM value_index WHERE entity_id = ? AND property = ?",
+                [entity_id, prop]).fetchone()[0])
+
+    def values_of_entity(self, entity_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._x(f"SELECT {self._VALUE_COLS} FROM value_index WHERE entity_id = ?",
+                           [entity_id]).fetchall()
+        return [self._row_to_value(r) for r in rows]
+
+    def count_values(self) -> int:
+        with self._lock:
+            return int(self._x("SELECT count(*) FROM value_index").fetchone()[0])
+
+    # links between two values of one (subject, property): distinct | conflict |
+    # conditional. `sig` fingerprints the two wordings that were judged.
+
+    def upsert_value_link(self, a_id: str, b_id: str, kind: str, *, entity_id: str,
+                          prop: str, scope: str | None, condition: str = "",
+                          reason: str = "", sig: str = "", run_id: str = "") -> None:
+        a, b = sorted((a_id, b_id))
+        if a == b:
+            return
+        with self._lock:
+            self._x("DELETE FROM value_links WHERE a_id = ? AND b_id = ?", [a, b])
+            self._x("INSERT INTO value_links VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    [a, b, entity_id, prop, scope, kind, condition, reason, sig, run_id,
+                     time.time()])
+
+    def value_links_for(self, ids: Sequence[str],
+                        kinds: Sequence[str] | None = None) -> list[dict]:
+        if not ids:
+            return []
+        ids = list(ids)
+        ca, pa = _in("a_id", ids)
+        cb, pb = _in("b_id", ids)
+        extra, pk = "", []
+        if kinds:
+            ck, pk = _in("kind", list(kinds))
+            extra = f" AND {ck}"
+        with self._lock:
+            rows = self._x(
+                f"""SELECT a_id, b_id, entity_id, property, scope, kind, condition, reason,
+                           sig, run_id, created_at FROM value_links
+                    WHERE ({ca} OR {cb}){extra}""", [*pa, *pb, *pk]).fetchall()
+        return [{"a_id": r[0], "b_id": r[1], "entity_id": r[2], "property": r[3],
+                 "scope": r[4], "kind": r[5], "condition": r[6] or "", "reason": r[7] or "",
+                 "sig": r[8] or "", "run_id": r[9], "created_at": r[10]} for r in rows]
+
+    def value_links_of(self, entity_id: str, prop: str | None = None,
+                       kinds: Sequence[str] | None = None) -> list[dict]:
+        """Links between the values of one subject (and property)."""
+        clause, params = "entity_id = ?", [entity_id]
+        if prop is not None:
+            clause += " AND property = ?"; params.append(prop)
+        if kinds:
+            ck, pk = _in("kind", list(kinds))
+            clause += f" AND {ck}"; params.extend(pk)
+        with self._lock:
+            rows = self._x(
+                f"""SELECT a_id, b_id, entity_id, property, scope, kind, condition, reason,
+                           sig, run_id, created_at FROM value_links WHERE {clause}
+                    ORDER BY created_at""", params).fetchall()
+        return [{"a_id": r[0], "b_id": r[1], "entity_id": r[2], "property": r[3],
+                 "scope": r[4], "kind": r[5], "condition": r[6] or "", "reason": r[7] or "",
+                 "sig": r[8] or "", "run_id": r[9], "created_at": r[10]} for r in rows]
+
+    def count_value_links(self, kinds: Sequence[str]) -> int:
+        clause, params = _in("kind", list(kinds))
+        with self._lock:
+            return int(self._x(f"SELECT count(*) FROM value_links WHERE {clause}",
+                               params).fetchone()[0])
+
+    # merges: a wording that was folded into another value of the same set.
+
+    def add_value_merge(self, *, from_id: str, into_id: str, entity_id: str, prop: str,
+                        scope: str | None, from_value: str, from_norm: str,
+                        from_text: str, signals: list[str], reason: str,
+                        run_id: str) -> None:
+        with self._lock:
+            self._x("DELETE FROM value_merges WHERE from_id = ?", [from_id])
+            self._x("INSERT INTO value_merges VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [from_id, into_id, entity_id, prop, scope, from_value, from_norm,
+                     from_text, _j(signals), reason, run_id, time.time()])
+            # Whatever was merged into the merged-away value now lives on.
+            self._x("UPDATE value_merges SET into_id = ? WHERE into_id = ?",
+                    [into_id, from_id])
+
+    _MERGE_COLS = ("from_id, into_id, entity_id, property, scope, from_value, from_norm, "
+                   "from_text, signals, reason, run_id, merged_at")
+
+    @staticmethod
+    def _row_to_merge(r) -> dict:
+        return {"from_id": r[0], "into_id": r[1], "entity_id": r[2], "property": r[3],
+                "scope": r[4], "from_value": r[5], "from_norm": r[6], "from_text": r[7],
+                "signals": _u(r[8], []), "reason": r[9] or "", "run_id": r[10],
+                "merged_at": r[11]}
+
+    def value_merged_into(self, vid: str) -> str | None:
+        """The value a merged-away wording now stands for, or None."""
+        with self._lock:
+            r = self._x("SELECT into_id FROM value_merges WHERE from_id = ?",
+                        [vid]).fetchone()
+        return r[0] if r else None
+
+    def value_merges(self, *, into_ids: Sequence[str] | None = None,
+                     entity_id: str | None = None) -> list[dict]:
+        if into_ids is not None:
+            if not into_ids:
+                return []
+            clause, params = _in("into_id", list(into_ids))
+        elif entity_id is not None:
+            clause, params = "entity_id = ?", [entity_id]
+        else:
+            clause, params = "1 = 1", []
+        with self._lock:
+            rows = self._x(f"""SELECT {self._MERGE_COLS} FROM value_merges
+                               WHERE {clause} ORDER BY merged_at""", params).fetchall()
+        return [self._row_to_merge(r) for r in rows]
+
+    def value_merges_citing(self, signal_ids: Sequence[str]) -> list[dict]:
+        """Merge records whose wording came from any of these signals."""
+        wanted = set(signal_ids)
+        if not wanted:
+            return []
+        return [m for m in self.value_merges() if wanted & set(m["signals"])]
+
+    def set_value_merge_signals(self, from_id: str, signals: list[str]) -> None:
+        with self._lock:
+            self._x("UPDATE value_merges SET signals = ? WHERE from_id = ?",
+                    [_j(signals), from_id])
+
+    def delete_value_merges(self, from_ids: Sequence[str]) -> int:
+        if not from_ids:
+            return 0
+        clause, params = _in("from_id", list(from_ids))
+        with self._lock:
+            n = int(self._x(f"SELECT count(*) FROM value_merges WHERE {clause}",
+                            params).fetchone()[0])
+            self._x(f"DELETE FROM value_merges WHERE {clause}", params)
+        return n
+
+    def count_value_merges(self) -> int:
+        with self._lock:
+            return int(self._x("SELECT count(*) FROM value_merges").fetchone()[0])
 
 
 # ── Container ────────────────────────────────────────────────────────────────

@@ -136,6 +136,16 @@ class SourceEvidence(BaseModel):
     signals: int
 
 
+class ValueConflictOut(BaseModel):
+    """Two values of one belief that cannot both hold (`conflict`), or that hold
+    under different conditions (`conditional`). Neither is preferred."""
+    kind: Literal["conflict", "conditional"]
+    a: str
+    b: str
+    condition: str = ""
+    reason: str = ""
+
+
 class EvidenceOut(BaseModel):
     """What a confidence rests on, so the number can be explained or re-judged."""
     signals: int = 0
@@ -161,6 +171,7 @@ class RecallResult(BaseModel):
     evidence: EvidenceOut | None = None
     quote: Quote | None = None
     values: list[ValueWeight] = Field(default_factory=list)
+    value_conflicts: list[ValueConflictOut] = Field(default_factory=list)
     created_at: float = 0.0
     updated_at: float | None = None
 
@@ -185,6 +196,8 @@ class SleepResponse(BaseModel):
     subject_retries: int = 0
     relations_resolved: int = 0
     reverse_retired: int = 0
+    values_matched: int = 0
+    claims_not_reinforcing: int = 0
     entities: dict[str, int] = Field(
         default_factory=dict,
         description="How subjects were identified: entities_by_key / by_alias / "
@@ -213,6 +226,10 @@ class EtchOut(BaseModel):
     values: list[ValueWeight] = Field(default_factory=list)
     claim_ids: list[str] = Field(default_factory=list)
     source_ids: list[str] = Field(default_factory=list)
+    value_conflicts: list[ValueConflictOut] = Field(
+        default_factory=list,
+        description="For properties compared by meaning: values of this belief that "
+                    "contradict each other, or hold under different conditions.")
     created_at: float
     updated_at: float
 
@@ -227,6 +244,67 @@ class ExportResponse(BaseModel):
 
 class ListedEtchOut(EtchOut):
     entity_type: str | None = None
+
+
+class ValueTensionOut(BaseModel):
+    """Another value of the same subject and property that this one contradicts
+    (`conflict`) or stands next to under a condition (`conditional`)."""
+    kind: Literal["conflict", "conditional"]
+    value: str
+    detail: str = ""
+    signals: int = 0
+    condition: str = ""
+    reason: str = ""
+
+
+class ValueOut(BaseModel):
+    """One value of a property compared by meaning, with what it rests on."""
+    id: str
+    entity_id: str
+    entity_name: str
+    entity_type: str | None = None
+    property: str
+    scope: str | None = None
+    value: str
+    detail: str = Field("", description="The full wording, when the property keeps one.")
+    active: bool = Field(True, description="False while not folded yet, or retracted.")
+    weight: float = Field(0.0, description="Share of the belief's weight, 0..1.")
+    signals: int = Field(0, description="Signals that stated this value, in any wording.")
+    sources: list[str] = Field(default_factory=list)
+    also_worded: list[str] = Field(
+        default_factory=list, description="Other wordings folded into this value.")
+    conflicts: list[ValueTensionOut] = Field(default_factory=list)
+    similarity: float | None = Field(None, description="To `q`, when one was given.")
+    created_at: float = 0.0
+
+
+class ValueListResponse(BaseModel):
+    """Values matching the filters: nearest to `q` first when given, else newest
+    first. `total` counts every match before paging."""
+    values: list[ValueOut] = Field(default_factory=list)
+    count: int = 0
+    total: int = 0
+    limit: int = 0
+    offset: int = 0
+
+
+class ConsolidateRequest(BaseModel):
+    scope: str | list[str] | None = None
+    property: str | None = None
+    dry_run: bool = Field(True, description="Report only; nothing is merged or linked.")
+    max_clusters: int | None = Field(
+        None, description="Model calls allowed for this run (default: the setting).")
+
+
+class ConsolidateResponse(BaseModel):
+    run_id: str
+    dry_run: bool
+    started_at: float
+    finished_at: float
+    budget_exhausted: bool = False
+    totals: dict[str, int] = Field(default_factory=dict)
+    sets: list[dict[str, Any]] = Field(default_factory=list)
+    text: str = Field("", description="The same report, readable.")
 
 
 class EtchListResponse(BaseModel):
@@ -461,6 +539,8 @@ class ForgetResponse(BaseModel):
     etches_refolded: int = 0
     versions_redacted: int = 0
     versions_deleted: int = 0
+    values_deleted: int = 0
+    merge_records_deleted: int = 0
     refold: Literal["done", "pending", "none"] = Field(
         "none", description="'pending' = beliefs that lost evidence are blanked now and "
                             "re-consolidated on the next worker tick.")
@@ -478,6 +558,9 @@ class StatsResponse(BaseModel):
     etches: int
     contested: int
     scopes: list[str]
+    values: int = 0
+    values_merged: int = 0
+    value_conflicts: int = 0
     sources_without_trust: list[str] = Field(
         default_factory=list,
         description="Deposit sources seen but not declared in a `sources:` block "

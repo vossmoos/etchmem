@@ -26,7 +26,8 @@ from app.schemas import (
     AssociateNode, AssociateResponse, ClaimOut, DossierResponse, EdgeOut,
     EtchListResponse, KnowledgeResponse, EntityOut, EtchOut, ListedEtchOut, Quote, RecallResult,
     ContextResponse, ContextSignalOut, ContextSubjectOut, ForgetResponse, SignalOut,
-    SignalRecordResponse, VersionOut,
+    SignalRecordResponse, ValueConflictOut, ValueListResponse, ValueOut, ValueTensionOut,
+    VersionOut,
 )
 from app.stores import C_NEW, ERASED, S_BATCHED, S_EXTRACTED, S_NEW, Etch, Signal, Stores
 from app.worker import Pipeline, TickSummary
@@ -34,6 +35,13 @@ from app.worker import Pipeline, TickSummary
 
 ETCHES_DEFAULT_LIMIT = 500
 ETCHES_MAX_LIMIT = 2000
+
+
+def _get(obj, name: str, default=None):
+    """A field of a stored value weight, kept as a dict or a model."""
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
 
 
 def _as_list(value: str | list[str] | None) -> list[str] | None:
@@ -139,7 +147,9 @@ class MemoryService:
         embedder: EmbeddingProvider | None = None,
         extractor: ClaimExtractor | None = None,
         resolver: ConflictResolver | None = None,
+        judge=None,
     ) -> None:
+        self._judge = judge
         self.embedder = embedder or build_embedder()
         self.stores = Stores(settings.data_dir, self.embedder.dim,
                              database_url=settings.database_url or None,
@@ -150,7 +160,8 @@ class MemoryService:
         self._resolver = resolver
         self._pipeline: Pipeline | None = None
         if extractor is not None and resolver is not None:
-            self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver)
+            self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver,
+                                      judge=judge)
 
     # ── remember ────────────────────────────────────────────────────────────
 
@@ -270,6 +281,9 @@ class MemoryService:
                 scope=h.row.get("scope"), source=h.row.get("source"),
                 details=details, evidence=evidence, values=values,
                 created_at=h.row.get("created_at", 0.0), updated_at=updated_at)
+            if as_of_ts is None and h.row.get("entity_id"):
+                results[h.id].value_conflicts = self._value_conflicts(
+                    h.row["entity_id"], h.row.get("property") or "")
             if h.id in views:
                 _reduce(results[h.id], views[h.id])
 
@@ -349,8 +363,119 @@ class MemoryService:
             for item in out:
                 if item.id in views:
                     _reduce(item, views[item.id])
+        for (e, _), item in zip(rows, out):
+            item.value_conflicts = self._value_conflicts(e.entity_id, e.property)
         return EtchListResponse(etches=out, count=len(out), total=total,
                                 limit=limit, offset=offset)
+
+    # ── values compared by meaning ───────────────────────────────────
+
+    def _value_conflicts(self, entity_id: str, prop: str) -> list[ValueConflictOut]:
+        """Contradictions among the values of one belief (none for most)."""
+        right = self.stores.right
+        links = right.value_links_of(entity_id, prop, ("conflict", "conditional"))
+        if not links:
+            return []
+        rows = {r["id"]: r for r in right.values_by_ids(
+            sorted({x for link in links for x in (link["a_id"], link["b_id"])}))}
+        return [ValueConflictOut(kind=link["kind"], a=rows[link["a_id"]]["value"],
+                                 b=rows[link["b_id"]]["value"], condition=link["condition"],
+                                 reason=link["reason"])
+                for link in links if link["a_id"] in rows and link["b_id"] in rows]
+
+    def values(self, *, scope: str | list[str] | None = None,
+               property: str | list[str] | None = None, entity: str | None = None,
+               q: str | None = None, limit: int = 100, offset: int = 0,
+               active_only: bool = True,
+               writers: list[str] | None = None) -> ValueListResponse:
+        """Single values of properties compared by meaning (`match: meaning`).
+
+        Without `q`: every value matching the filters, newest first ("all
+        guideline values in scope X"). With `q`: the values closest in meaning
+        to that text, within the same filters. Each value carries its evidence
+        and the values it contradicts."""
+        left, right = self.stores.left, self.stores.right
+        limit = max(1, min(int(limit), ETCHES_MAX_LIMIT))
+        offset = max(0, int(offset))
+        entity_id = None
+        if entity:
+            found = self._resolve_refs(entity, None, _scopes(scope))
+            if not found:
+                return ValueListResponse(limit=limit, offset=offset)
+            entity_id = found[0].id
+        qvec = self.embedder.embed([q])[0] if q and q.strip() else None
+        rows, total = right.find_values(scope=_scopes(scope), properties=_as_list(property),
+                                        entity_id=entity_id, qvec=qvec, limit=limit,
+                                        offset=offset)
+        allowed = None if writers is None else set(_as_list(writers) or [])
+        sets: dict[tuple[str, str], dict] = {}
+
+        def of(entity_id: str, prop: str) -> dict:
+            key = (entity_id, prop)
+            if key not in sets:
+                by_norm: dict[str, dict] = {}
+                for c in left.claims_for_pair(entity_id, prop):
+                    if c.polarity != "asserted":
+                        continue
+                    b = by_norm.setdefault(c.value_norm, {"signals": set(), "sources": set(),
+                                                         "detail": "", "at": -1.0})
+                    b["signals"].update(c.evidence_signal_ids)
+                    b["sources"].update(c.sources)
+                    if c.detail and c.event_time >= b["at"]:
+                        b["detail"], b["at"] = c.detail, c.event_time
+                etch = right.get_etch(f"{entity_id}::{prop}")
+                weights = {normalize_value(_get(v, "value")): v
+                           for v in (etch.values if etch else [])}
+                links: dict[str, list[dict]] = {}
+                for link in right.value_links_of(entity_id, prop, ("conflict", "conditional")):
+                    links.setdefault(link["a_id"], []).append({**link, "other": link["b_id"]})
+                    links.setdefault(link["b_id"], []).append({**link, "other": link["a_id"]})
+                sets[key] = {"claims": by_norm, "weights": weights, "links": links,
+                             "entity": right.get_entity(entity_id)}
+            return sets[key]
+
+        out: list[ValueOut] = []
+        for row, sim in rows:
+            ctx = of(row["entity_id"], row["property"])
+            ev = ctx["claims"].get(row["value_norm"], {})
+            w = ctx["weights"].get(row["value_norm"])
+            active = bool(w is not None and _get(w, "active", True))
+            if active_only and not active:
+                continue
+            if allowed is not None and not set(ev.get("sources", ())) <= allowed:
+                continue
+            conflicts = []
+            for link in ctx["links"].get(row["id"], []):
+                other = right.get_value(link["other"])
+                if other is None:
+                    continue
+                oev = ctx["claims"].get(other["value_norm"], {})
+                conflicts.append(ValueTensionOut(
+                    kind=link["kind"], value=other["value"], detail=oev.get("detail", ""),
+                    signals=len(oev.get("signals", ())), condition=link["condition"],
+                    reason=link["reason"]))
+            ent = ctx["entity"]
+            out.append(ValueOut(
+                id=row["id"], entity_id=row["entity_id"],
+                entity_name=ent.name if ent else row["entity_id"],
+                entity_type=ent.type if ent else None, property=row["property"],
+                scope=row["scope"], value=row["value"], detail=ev.get("detail", ""),
+                active=active, weight=float(_get(w, "weight", 0.0) or 0.0) if w else 0.0,
+                signals=len(ev.get("signals", ())), sources=sorted(ev.get("sources", ())),
+                also_worded=[m["from_text"] for m in right.value_merges(into_ids=[row["id"]])],
+                conflicts=conflicts, similarity=sim, created_at=row["created_at"] or 0.0))
+        return ValueListResponse(values=out, count=len(out), total=total,
+                                 limit=limit, offset=offset)
+
+    def consolidate(self, *, scope: str | list[str] | None = None,
+                    property: str | None = None, dry_run: bool = True,
+                    max_clusters: int | None = None) -> dict:
+        """Fold restatements among values compared by meaning, and mark the ones
+        that contradict. `dry_run` (the default) reports and changes nothing."""
+        from app.consolidate import Consolidator
+        return Consolidator(self._get_pipeline(), judge=self._judge).run(
+            scope=_scopes(scope), property=property, dry_run=dry_run,
+            max_clusters=max_clusters).to_dict()
 
     # ── know ─────────────────────────────────────────────────────────
 
@@ -720,6 +845,28 @@ class MemoryService:
         report.claims_deleted = left.delete_claims(sorted(delete_claims))
         report.signals_deleted = left.delete_signals(sorted(doomed))
 
+        # Values compared by meaning: a value no claim states any more leaves the
+        # index, and a wording folded into another value goes with its signals.
+        for m in right.value_merges_citing(sorted(doomed)):
+            remaining = [sid for sid in m["signals"] if sid not in doomed]
+            if remaining:
+                right.set_value_merge_signals(m["from_id"], remaining)
+            else:
+                report.merge_records_deleted += right.delete_value_merges([m["from_id"]])
+        for entity_id, prop in sorted(affected_pairs):
+            if entity_id in subject_ids:
+                continue
+            held = {c.value_norm for c in left.claims_for_pair(entity_id, prop)
+                    if c.polarity == "asserted"}
+            gone = [r["id"] for r in right.values_of_entity(entity_id)
+                    if r["property"] == prop and r["value_norm"] not in held]
+            report.values_deleted += right.delete_values(gone)
+        for subj in subjects:
+            report.values_deleted += right.delete_values(
+                [r["id"] for r in right.values_of_entity(subj.id)])
+            report.merge_records_deleted += right.delete_value_merges(
+                [m["from_id"] for m in right.value_merges(entity_id=subj.id)])
+
         # Beliefs.
         refold = False
         for entity_id, prop in sorted(affected_pairs):
@@ -779,6 +926,9 @@ class MemoryService:
             "etches": self.stores.right.count_etches(),
             "contested": self.stores.right.count_contested(),
             "scopes": left.scopes(),
+            "values": self.stores.right.count_values(),
+            "values_merged": self.stores.right.count_value_merges(),
+            "value_conflicts": self.stores.right.count_value_links(("conflict",)),
             "sources_without_trust": self._sources_without_trust(),
         }
 
@@ -796,7 +946,8 @@ class MemoryService:
         if self._pipeline is None:
             self._extractor = self._extractor or build_claim_extractor()
             self._resolver = self._resolver or build_conflict_resolver()
-            self._pipeline = Pipeline(self.stores, self.embedder, self._extractor, self._resolver)
+            self._pipeline = Pipeline(self.stores, self.embedder, self._extractor,
+                                      self._resolver, judge=self._judge)
         return self._pipeline
 
     @staticmethod

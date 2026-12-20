@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
@@ -34,9 +35,9 @@ from app.gate import ROUTE_CONTESTED, route_and_resolve, select_details
 from app.hashing import claim_hash
 from app.stores import (
     C_NEW, C_CONSOLIDATED, S_BATCHED, S_EXTRACTED, S_NEW,
-    Claim, Etch, Stores,
+    Claim, Etch, Stores, pair_sig, value_id,
 )
-from app.text import clamp_text, normalize_entity_name, normalize_value
+from app.text import clamp_text, normalize_entity_name, normalize_value, value_wording
 
 log = logging.getLogger("etchmem.worker")
 
@@ -54,6 +55,8 @@ class TickSummary:
     claims_unsupported: int = 0      # claims the verify step found the signal not to state
     subject_retries: int = 0         # signals re-read after a compound entity_name
     relations_resolved: int = 0      # claim values resolved to an entity (edges)
+    values_matched: int = 0          # values found by meaning to restate a known one
+    claims_not_reinforcing: int = 0  # reinforce-only source, no known value to add to
     reverse_retired: int = 0         # reverse beliefs retired when their fact changed
     # How subjects were identified this tick — see entities.ResolutionStats.
     entities: dict[str, int] = field(default_factory=dict)
@@ -140,6 +143,7 @@ class Pipeline:
         embedder: EmbeddingProvider,
         extractor: ClaimExtractor,
         resolver: ConflictResolver,
+        judge=None,
     ) -> None:
         self._s = stores
         self._embed = embedder
@@ -148,15 +152,39 @@ class Pipeline:
         from app.ext import load_extensions
         self._registry = load_extensions()
         self._entities = EntityResolver(stores.right, embedder, self._registry)
+        self._judge = judge
+        # One writer at a time: a tick and a consolidation run never interleave.
+        self.write_lock = threading.RLock()
+
+    @property
+    def registry(self):
+        return self._registry
+
+    @property
+    def stores(self) -> Stores:
+        return self._s
+
+    @property
+    def embedder(self) -> EmbeddingProvider:
+        return self._embed
+
+    def value_judge(self):
+        """The model that compares values by meaning; built on first use, and
+        only when a property declares `match: meaning`."""
+        if self._judge is None and self._registry.meaning_properties():
+            from app.agents import build_value_judge
+            self._judge = build_value_judge(self._registry)
+        return self._judge
 
     # ── one full tick ──────────────────────────────────────────────────────
 
     def run_once(self) -> TickSummary:
         summary = TickSummary()
-        self.batch_pass(summary)
-        self.extract_pass(summary)
-        self.fold_pass(summary)
-        self._s.left.expire()
+        with self.write_lock:
+            self.batch_pass(summary)
+            self.extract_pass(summary)
+            self.fold_pass(summary)
+            self._s.left.expire()
         return summary
 
     # ── Stage 1: batch / dedup ───────────────────────────────────────────────
@@ -571,6 +599,12 @@ class Pipeline:
             detail = clamp_text(detail, settings.detail_max_chars) or None
         if obj is not None:
             summary.relations_resolved += 1
+        elif self._registry.matches_by_meaning(ec.property):
+            known = self._known_value(entity, ec, value, detail, rep, sources, summary)
+            if known is None:
+                return
+            value, detail = known
+            value_norm = normalize_value(value)
         cid = claim_hash(entity.id, ec.property, value_norm, ec.polarity)
         claim = Claim(
             id=cid,
@@ -596,6 +630,70 @@ class Pipeline:
         self._s.left.upsert_claim(claim)
         summary.claims_written += 1
 
+    def _known_value(self, entity, ec, value, detail, rep, sources, summary):
+        """A `match: meaning` value: the value memory already holds that this one
+        restates, else the value itself (now known). None = drop the claim.
+
+        Exact text, then a wording merged away earlier, then the nearest values
+        of this subject and property with one model call. Never looks outside
+        the (subject, property), so never outside the scope."""
+        right, prop = self._s.right, ec.property
+        vid = value_id(entity.id, prop, normalize_value(value))
+        if right.get_value(vid) is not None:
+            return value, detail
+        seen: set[str] = set()
+        into = right.value_merged_into(vid)
+        while into and into not in seen:
+            seen.add(into)
+            row = right.get_value(into)
+            if row is not None:
+                summary.values_matched += 1
+                return row["value"], None
+            into = right.value_merged_into(into)
+
+        text = value_wording(value, detail)
+        vec = self._embed.embed([text])[0]
+        near = [(row, sim) for row, sim in right.search_values(
+                    vec, entity_id=entity.id, prop=prop,
+                    top_k=max(1, settings.value_candidates))
+                if sim >= settings.value_sim]
+        verdict = None
+        if near:
+            try:
+                judge = self.value_judge()
+                verdict = _with_retry(lambda: judge.same_value(
+                    prop, text, [row["text"] for row, _ in near]))
+            except Exception:
+                log.exception("value judgement failed; %r is kept as a new value", value)
+        def link(this: dict) -> None:
+            for i, kind, condition, reason in (verdict.contradicts if verdict else ()):
+                other = near[i][0]
+                if other["id"] != this["id"]:
+                    right.upsert_value_link(
+                        this["id"], other["id"], kind, entity_id=entity.id, prop=prop,
+                        scope=rep.scope, condition=condition, reason=reason,
+                        sig=pair_sig(this["text"], other["text"]))
+
+        if verdict is not None and verdict.match is not None:
+            summary.values_matched += 1
+            # The known value's own wording stays; this signal is its evidence.
+            known = near[verdict.match][0]
+            link(known)
+            return known["value"], None
+        if sources and all(self._registry.reinforce_only(s) for s in sources):
+            summary.claims_not_reinforcing += 1
+            return None
+        if ec.polarity != "asserted":
+            return value, detail          # a denial of something never held
+        right.add_value(entity_id=entity.id, prop=prop, scope=rep.scope, value=value,
+                        value_norm=normalize_value(value), text=text, vec=vec)
+        link({"id": vid, "text": text})
+        if not near or verdict is not None:
+            # Already compared with its neighbours here: the consolidation job
+            # does not judge it again. A failed judgement leaves it for the job.
+            right.mark_values_checked([vid])
+        return value, detail
+
     # ── Stage 3: fold claims → etches ────────────────────────────────────────
 
     def source_trust(self) -> dict[str, float]:
@@ -613,6 +711,10 @@ class Pipeline:
         return {s.id: s.source for s in self._s.left.signals_by_ids(ids)}
 
     def fold_pass(self, summary: TickSummary) -> None:
+        with self.write_lock:
+            self._fold_pass(summary)
+
+    def _fold_pass(self, summary: TickSummary) -> None:
         pairs = list(self._s.left.pairs_with_new_claims())
         seen_pairs = set(pairs)
         i = 0
@@ -781,6 +883,20 @@ class WorkerLoop:
         self._pipeline = pipeline
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._last_consolidation = time.time()
+
+    def _consolidate_due(self) -> bool:
+        every = settings.consolidate_interval_seconds
+        return (every > 0 and time.time() - self._last_consolidation >= every
+                and bool(self._pipeline.registry.meaning_properties()))
+
+    def _consolidate(self) -> None:
+        from app.consolidate import Consolidator
+        self._last_consolidation = time.time()
+        report = Consolidator(self._pipeline).run(dry_run=False)
+        totals = report.to_dict()["totals"]
+        if totals["model_calls"]:
+            log.info("value consolidation: %s", totals)
 
     def start(self) -> None:
         if self._task is None:
@@ -800,6 +916,11 @@ class WorkerLoop:
                 await asyncio.to_thread(self._pipeline.run_once)
             except Exception:  # never let the loop die
                 log.exception("worker tick failed")
+            if self._consolidate_due():
+                try:
+                    await asyncio.to_thread(self._consolidate)
+                except Exception:
+                    log.exception("value consolidation failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=settings.worker_interval_seconds)
             except asyncio.TimeoutError:

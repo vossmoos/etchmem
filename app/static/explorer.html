@@ -145,6 +145,10 @@
   .badge.settled { color: var(--settled); background: var(--settled-bg); }
   .badge.contested { color: var(--contested); background: var(--contested-bg); }
   .badge.signal { color: var(--signal); background: var(--signal-bg); }
+  .badge.conflict { color: var(--contested); background: var(--contested-bg); margin-left: 6px; }
+  .belief-conflicts { margin: 8px 0 0; padding: 8px 12px; border-left: 3px solid var(--contested);
+    background: var(--contested-bg); font-size: 13px; }
+  .belief-conflicts div + div { margin-top: 6px; }
   .belief-value { font-size: 14px; color: var(--ink); margin: 8px 0 10px;
                   padding-left: 12px; border-left: 3px solid var(--accent); }
   .belief-narrative { color: var(--body); font-size: 13px; margin-bottom: 12px; }
@@ -444,16 +448,25 @@ function beliefEntry(r) {
     <span class="conf">Confidence
       <span class="conf-track"><span class="conf-fill" style="width:${pct(r.confidence)}%"></span></span>
       ${pct(r.confidence)}%</span>` : "";
+  const tensions = r.value_conflicts || [];
+  const conflictBadge = tensions.some(t => t.kind === "conflict")
+    ? `<span class="badge conflict">values conflict</span>` : "";
+  const conflicts = tensions.length ? `
+    <div class="belief-conflicts">${tensions.map(t => `
+      <div><b>${t.kind === "conflict" ? "Contradict each other" : "Hold under a condition"}:</b>
+        ${esc(t.a)} &harr; ${esc(t.b)}${t.condition ? ` <i>(${esc(t.condition)})</i>` : ""}</div>`).join("")}
+    </div>` : "";
   const dossier = r.origin === "etch" ? `
     <button class="dossier-link" data-etch="${esc(r.id)}">Belief dossier &rarr;</button>` : "";
   return `
   <article class="belief">
     <div class="belief-top">
       <div class="belief-subject">${subject}</div>
-      <span class="badge ${status}">${esc(status)}</span>
+      <span><span class="badge ${status}">${esc(status)}</span>${conflictBadge}</span>
     </div>
     ${r.value ? `<div class="belief-value">${esc(r.value)}</div>` : ""}
     <div class="belief-narrative">${esc(r.content)}</div>
+    ${conflicts}
     <div class="belief-foot">
       ${conf}
       ${r.version != null ? `<span>Version ${r.version}</span>` : ""}

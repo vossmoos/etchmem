@@ -713,6 +713,186 @@ class PydanticAIConflictResolver(ConflictResolver):
 
 # ── Factories ─────────────────────────────────────────────────────────────────
 
+# ── Values compared by meaning: a restatement, or a new value? ───────────────
+
+class ValueTension(BaseModel):
+    a: int
+    b: int
+    kind: Literal["conflict", "conditional"] = Field(
+        ..., description="conflict: both cannot hold. conditional: both hold, each under "
+                         "its own condition, stated in `condition`.")
+    condition: str = Field("", description="For conditional: when each one applies.")
+    reason: str = ""
+
+
+class ValueContradiction(BaseModel):
+    value: int = Field(..., description="Number of the existing value the new one "
+                                        "contradicts.")
+    kind: Literal["conflict", "conditional"] = "conflict"
+    condition: str = ""
+    reason: str = ""
+
+
+class SameValueVerdict(BaseModel):
+    match: int | None = Field(
+        None, description="The number of the existing value the new one RESTATES, or "
+                          "null when it restates none of them.")
+    contradicts: list[ValueContradiction] = Field(default_factory=list)
+    reason: str = ""
+
+
+class ValueGroup(BaseModel):
+    canonical: str = Field("", description="The one statement every member makes, "
+                                           "in one sentence.")
+    members: list[int] = Field(..., description="Numbers of values that state the same "
+                                                "thing (two or more).")
+    reason: str = ""
+
+
+class ClusterVerdict(BaseModel):
+    groups: list[ValueGroup] = Field(default_factory=list)
+    tensions: list[ValueTension] = Field(default_factory=list)
+
+
+@dataclass
+class SameValue:
+    """match: index of the candidate the new value restates, or None.
+    contradicts: (index, kind, condition, reason) for candidates it contradicts."""
+    match: int | None = None
+    contradicts: list[tuple[int, str, str, str]] = field(default_factory=list)
+
+
+@dataclass
+class ClusterJudgement:
+    """groups: lists of member indexes that state one thing. tensions: (a, b, kind,
+    condition, reason) between members that contradict or hold under conditions."""
+    groups: list[list[int]] = field(default_factory=list)
+    tensions: list[tuple[int, int, str, str, str]] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)      # one per group
+
+
+_SAME_VALUE_SYSTEM = """\
+You are etchmem's value matcher. Memory holds several values of one property of
+one subject. A new value was just read from a signal. Decide whether it RESTATES
+one of the existing values.
+
+A restatement: the two state the same thing in other words. Whatever holds for
+one holds for the other.
+
+Not a restatement:
+- they state opposite things ("X" against "not X");
+- one is narrower, holds only under a condition the other does not have, or adds
+  something the other does not state;
+- they share a topic or words but say different things.
+
+contradicts: existing values the new one cannot hold together with: kind
+"conflict". When a condition reconciles the two (one holds when C, the other when
+not C), kind "conditional" with that condition. Real contradictions only; never
+the value you matched.
+
+When in doubt, answer match null: a wrong match folds two different values into
+one, a missed one is repaired later.
+"""
+
+_CLUSTER_SYSTEM = """\
+You are etchmem's value consolidator. You get several values of one property of
+one subject, numbered. They were picked because they look alike; many of them
+do NOT state the same thing.
+
+groups: values that state the SAME thing: the same fact, requirement or idea,
+however worded, and also when each states it for a different specific example.
+Write that shared statement as `canonical`, then keep only members that state it.
+The test: whatever the canonical statement says, every member says too, and no
+member says anything more.
+  Same: "returns are accepted within 30 days" / "customers may send items back
+  for a month" / "the return window is thirty days" → one statement.
+  Different: "returns are accepted within 30 days" / "returns need a receipt" /
+  "returned items must be unused" → three statements about returns; they share
+  a topic but say different things.
+Never group a statement with its opposite ("X" / "not X") or with a version that
+holds only under a condition. Every value is in at most one group.
+
+tensions: pairs of values (by number) that cannot both hold: kind "conflict".
+When a condition reconciles them (one holds when C, the other when not C), kind
+"conditional" with that condition in `condition`. Do not invent a condition the
+values do not support. Report real contradictions only.
+
+A wrong group folds different values into one for good; a missed one is found
+again in the next run. When unsure, leave a value out.
+"""
+
+
+def _numbered(values: list[str]) -> str:
+    return "\n".join(f"[{i}] {' '.join((v or '').split())[:600]}" for i, v in enumerate(values))
+
+
+class ValueJudge(ABC):
+    """Decides whether wordings state the same thing. `prop` names the property;
+    every text is one value's wording (its label and, when kept, its detail)."""
+
+    @abstractmethod
+    def same_value(self, prop: str, new: str, candidates: list[str]) -> SameValue:
+        """Does `new` restate one of `candidates`, and which does it contradict?"""
+
+    @abstractmethod
+    def judge_cluster(self, prop: str, values: list[str]) -> ClusterJudgement:
+        """Which of these values state one thing, and which contradict."""
+
+
+class PydanticAIValueJudge(ValueJudge):
+    def __init__(self, model: str | None = None,
+                 registry: "ExtRegistry | None" = None) -> None:
+        self._model = model
+        self._registry = registry
+        self._agents: dict[tuple[str, str], object] = {}
+
+    def _agent(self, prop: str, kind: str):
+        from pydantic_ai import Agent
+
+        spec = (self._registry.judge_model(prop) if self._registry else "") or ""
+        model = spec or self._model or settings.value_model or settings.claim_model
+        key = (model, kind)
+        if key not in self._agents:
+            output, system = ((SameValueVerdict, _SAME_VALUE_SYSTEM) if kind == "same"
+                              else (ClusterVerdict, _CLUSTER_SYSTEM))
+            self._agents[key] = Agent(model_for(model), output_type=output,
+                                      system_prompt=system, model_settings=model_settings())
+        return self._agents[key]
+
+    def same_value(self, prop, new, candidates):
+        if not candidates:
+            return SameValue()
+        prompt = (f"Property: {prop}\n\nNew value:\n{' '.join(new.split())[:600]}"
+                  f"\n\nExisting values:\n{_numbered(candidates)}")
+        out = self._agent(prop, "same").run_sync(prompt).output
+        n = len(candidates)
+        match = out.match if out.match is not None and 0 <= out.match < n else None
+        return SameValue(match=match, contradicts=[
+            (c.value, c.kind, c.condition.strip(), c.reason.strip())
+            for c in out.contradicts if 0 <= c.value < n and c.value != match])
+
+    def judge_cluster(self, prop, values):
+        out = self._agent(prop, "cluster").run_sync(
+            f"Property: {prop}\n\nValues:\n{_numbered(values)}").output
+        n = len(values)
+        seen: set[int] = set()
+        groups, reasons = [], []
+        for g in out.groups:
+            members = [m for m in dict.fromkeys(g.members) if 0 <= m < n and m not in seen]
+            if len(members) >= 2:
+                seen.update(members)
+                groups.append(members)
+                canonical, reason = g.canonical.strip(), g.reason.strip()
+                reasons.append(canonical + (" — " if canonical and reason else "") + reason)
+        tensions = [(t.a, t.b, t.kind, t.condition.strip(), t.reason.strip())
+                    for t in out.tensions if 0 <= t.a < n and 0 <= t.b < n and t.a != t.b]
+        return ClusterJudgement(groups=groups, tensions=tensions, reasons=reasons)
+
+
+def build_value_judge(registry: "ExtRegistry | None" = None) -> ValueJudge:
+    return PydanticAIValueJudge(registry=registry)
+
+
 def build_claim_extractor() -> ClaimExtractor:
     return PydanticAIClaimExtractor()
 

@@ -53,3 +53,10 @@ def clamp_text(text: str, limit: int) -> str:
         return head[:ends[-1]].rstrip() + " …"
     space = head.rfind(" ")
     return (head[:space] if space >= limit // 2 else head).rstrip(" ,;:-") + "…"
+
+
+def value_wording(value: str, detail: str | None = None) -> str:
+    """What a value says, for comparing values by meaning: its label and, when
+    the property keeps one, its full wording."""
+    value, detail = (value or "").strip(), (detail or "").strip()
+    return f"{value} — {detail}" if detail and detail != value else value

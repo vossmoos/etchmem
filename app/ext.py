@@ -48,6 +48,24 @@ detail is not part of identity; when a label is asserted again the detail with
 the latest event time wins. `label_hint` / `detail_hint` steer the extractor
 for that property. Without `detail: true` nothing changes.
 
+A property may declare `multi: true`: it then holds several values side by
+side (each with its own evidence) instead of one value that wins. And it may
+declare `match: meaning`: a new value is compared BY MEANING with the values
+this subject already holds for the property, and a model decides whether it
+restates one of them or is new. A restatement is recorded as evidence for the
+existing value; values that contradict each other are marked as a conflict.
+
+    properties:
+      - name: guideline
+        multi: true                # many values, none wins
+        match: meaning             # text (default) | meaning
+        detail: true               # short label + full wording
+        # judge_model: openai:...  # optional: model for the same/new judgement
+
+Both are off by default. A source may declare `reinforce_only: true`: on
+`match: meaning` properties its claims may add evidence to a value memory
+already holds, never bring in a new one.
+
 A top-level `sources:` block declares how far each deposit source is believed
 (`name: {trust: 0..1, description}` or `name: 0.9`). Confidence is built from it,
 see README "Confidence". It is declared here, by the domain owner, and never
@@ -72,6 +90,10 @@ MATCH_FUZZY = "fuzzy"
 
 _IDENT_PUNCT = re.compile(r"[\s_]+")
 
+MATCH_TEXT = "text"
+MATCH_MEANING = "meaning"
+
+
 @dataclass(frozen=True)
 class PropSpec:
     name: str
@@ -92,6 +114,12 @@ class PropSpec:
     # True when the VALUE is only a short label and the full wording travels in
     # `detail` (see module docstring). Identity stays on the label.
     detail: bool = False
+    # True when the property holds several values side by side, none winning.
+    multi: bool = False
+    # "text" (values are the same when their normalised text is) or "meaning"
+    # (a model decides whether a new value restates one the subject holds).
+    match: str = MATCH_TEXT
+    judge_model: str = ""
     label_hint: str = ""
     detail_hint: str = ""
     domain: str = ""
@@ -153,6 +181,8 @@ class SourceSpec:
     trust: float
     description: str = ""
     domain: str = ""
+    # On `match: meaning` properties: add evidence to known values only.
+    reinforce_only: bool = False
 
 
 @dataclass
@@ -339,6 +369,25 @@ class ExtRegistry:
         spec = self.by_name.get(property)
         return spec.relation if spec else None
 
+    def matches_by_meaning(self, property: str) -> bool:
+        """Are this property's values compared by meaning, not by text?"""
+        spec = self.by_name.get(property)
+        return bool(spec and spec.match == MATCH_MEANING and not spec.relation)
+
+    def meaning_properties(self) -> list[str]:
+        return sorted(s.name for s in self.specs
+                      if s.match == MATCH_MEANING and not s.relation)
+
+    def multi_properties(self) -> set[str]:
+        return {s.name for s in self.specs if s.multi}
+
+    def judge_model(self, property: str) -> str:
+        spec = self.by_name.get(property)
+        return spec.judge_model if spec else ""
+
+    def reinforce_only(self, source: str | None) -> bool:
+        return any(s.name == source and s.reinforce_only for s in self.sources)
+
     def has_detail(self, property: str) -> bool:
         """Does this property carry a full-wording `detail` next to its label?"""
         spec = self.by_name.get(property)
@@ -376,6 +425,10 @@ def _coerce_spec(raw: dict, domain: str) -> PropSpec:
         kind=str(raw.get("kind", "property")).strip().lower(),
         distributive=bool(raw.get("distributive", False)),
         detail=bool(raw.get("detail", False)),
+        multi=bool(raw.get("multi", False)),
+        match=(MATCH_MEANING if str(raw.get("match", "")).strip().lower() == MATCH_MEANING
+               else MATCH_TEXT),
+        judge_model=str(raw.get("judge_model", "") or "").strip(),
         label_hint=str(raw.get("label_hint", "")).strip(),
         detail_hint=str(raw.get("detail_hint", "")).strip(),
         relation=(str(raw["relation"]).strip() if raw.get("relation") else None),
@@ -405,8 +458,10 @@ def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
 def _coerce_source(name: str, raw, domain: str) -> SourceSpec | None:
     """`name: {trust: 0.9, description: ...}` or the short form `name: 0.9`."""
     name = name.strip()
+    reinforce = False
     if isinstance(raw, dict):
         value, desc = raw.get("trust"), str(raw.get("description", "")).strip()
+        reinforce = bool(raw.get("reinforce_only", False))
     else:
         value, desc = raw, ""
     try:
@@ -415,7 +470,8 @@ def _coerce_source(name: str, raw, domain: str) -> SourceSpec | None:
         return None
     if not name or not 0.0 <= trust <= 1.0:
         return None
-    return SourceSpec(name=name, trust=trust, description=desc, domain=domain)
+    return SourceSpec(name=name, trust=trust, description=desc, domain=domain,
+                      reinforce_only=reinforce)
 
 
 def load_extensions(path: str | None = None) -> ExtRegistry:
@@ -424,7 +480,9 @@ def load_extensions(path: str | None = None) -> ExtRegistry:
     if path is None:
         from app.config import settings
         path = settings.ext_dir
+    from app.config import settings as _settings
     if not path or not os.path.isdir(path):
+        _settings.ext_multi_values = frozenset()
         return ExtRegistry([], [], [])
 
     props: dict[str, PropSpec] = {}
@@ -449,4 +507,8 @@ def load_extensions(path: str | None = None) -> ExtRegistry:
             sspec = _coerce_source(str(name), raw, domain)
             if sspec is not None:
                 srcs[sspec.name] = sspec
-    return ExtRegistry(list(props.values()), list(ents.values()), list(srcs.values()))
+    reg = ExtRegistry(list(props.values()), list(ents.values()), list(srcs.values()))
+    # The gate reads multi-valued properties from settings: declared ones join
+    # those named in ETCHMEM_MULTI_VALUE_PROPERTIES.
+    _settings.ext_multi_values = frozenset(reg.multi_properties())
+    return reg
