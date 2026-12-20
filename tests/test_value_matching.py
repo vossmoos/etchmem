@@ -403,6 +403,16 @@ def test_values_judged_on_arrival_are_not_judged_again(svc):
     assert sorted(held(svc)) == [A, OTHER]
 
 
+def test_value_judged_new_on_arrival_is_left_for_the_job_when_recheck_is_on(svc, monkeypatch):
+    monkeypatch.setattr(S, "consolidate_recheck_new", True)
+    svc.judge.match_on_arrival = False               # the strict pair check says "new"
+    put(svc, f"store/shop|guideline|{A}")
+    put(svc, f"store/shop|guideline|{B}")            # judged new, left unchecked
+    assert len(held(svc)) == 2
+    report = svc.consolidate(scope="shop", dry_run=False)
+    assert report["totals"]["model_calls"] == 1 and len(held(svc)) == 1
+
+
 def test_value_whose_arrival_judgement_failed_is_left_for_the_job(svc):
     def boom(*a, **k):
         raise RuntimeError("model down")

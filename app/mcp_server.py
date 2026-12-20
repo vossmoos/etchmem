@@ -24,6 +24,7 @@ REST-only on purpose: an agent should not be able to delete memory by mistake.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -216,10 +217,13 @@ def values(
 
 
 @mcp.tool()
-def sleep() -> dict[str, int]:
+async def sleep() -> dict[str, int]:
     """Run one full pipeline tick now: batch (dedup) → extract (claims) →
     fold (etches). Returns counts of work done."""
-    return _svc().sleep()
+    # In a worker thread, never on the server's event loop: the pipeline makes blocking LLM
+    # calls (pydantic-ai run_sync), which fail with "this event loop is already running" on a
+    # running loop, and the server would answer nothing until the tick ended.
+    return await asyncio.to_thread(_svc().sleep)
 
 
 @mcp.tool()

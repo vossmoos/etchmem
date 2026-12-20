@@ -980,7 +980,10 @@ Via environment / `.env` (see `.env.example`). Highlights:
   `ETCHMEM_CONSOLIDATE_MAX_CLUSTERS` (200 model calls per run),
   `ETCHMEM_CONSOLIDATE_NEIGHBORS`, `ETCHMEM_CONSOLIDATE_CLUSTER_MAX`,
   `ETCHMEM_CONSOLIDATE_PAGE_SIZE`, `ETCHMEM_CONSOLIDATE_CONCURRENCY` — the
-  value consolidation job.
+  value consolidation job. `ETCHMEM_CONSOLIDATE_RECHECK_NEW` (false): when true,
+  a value the strict arrival judgement called new is left for the job, whose
+  cluster judgement folds restatements a pair check kept apart (one more model
+  call per such value, once).
 - `ETCHMEM_EXT_DIR` — folder of claim-extension YAML files (see above).
 - `ETCHMEM_SOURCE_TRUST_JSON` / `ETCHMEM_TRUST_GAP` — trust-based conflict
   resolution: rank your sources, let policy settle disagreements.
