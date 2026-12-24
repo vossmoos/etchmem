@@ -1,0 +1,23 @@
+# Product facts shared by every agent.
+domain: products
+properties:
+  - name: value_proposition
+    description: What the product does for the customer, in one or two sentences.
+    multi: true
+    match: meaning
+    detail: true
+    entity_types: [product]
+
+  - name: target_segment
+    description: Who the product is for.
+    multi: true
+    entity_types: [product]
+
+  - name: pricing_model
+    description: How the product is priced.
+    entity_types: [product]
+
+  - name: competitor
+    description: A product it is compared with.
+    multi: true
+    entity_types: [product]

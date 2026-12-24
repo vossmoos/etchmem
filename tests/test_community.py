@@ -566,3 +566,33 @@ def test_a_database_from_before_reviews_keeps_its_knowledge(svc):
     etch = _client("k-admin").get("/v1/etches").json()["etches"][0]
     assert etch["kind"] == "instruction" and "use many emojis" in str(etch)
     assert "keep it short" not in str(etch)
+
+
+# ── console, packaging ───────────────────────────────────────────────────────
+
+def test_console_and_explorer_pages_are_served_without_a_key(svc):
+    c = _client(None)
+    assert "etchmem console" in c.get("/ui").text
+    assert "Beliefs Explorer" in c.get("/explorer").text
+    assert c.get("/", follow_redirects=False).headers["location"] == "ui"
+    assert c.get("/v1/config").status_code == 401          # the data behind them is not
+
+
+def test_the_example_configuration_is_valid():
+    here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "config.example")
+    snap, problems = read_folder(here, os.path.join(here, "ext"))
+    assert problems == []
+    assert snap.agent("ebdr").reads == ("outreach-playbook", "product-facts")
+    assert snap.registry.kind_of("messaging_rule") == "instruction"
+
+
+def test_health_reports_the_configuration_and_a_refused_change(svc, cfg):
+    h = _client(None).get("/v1/health").json()
+    assert h["config"] == stream.current().version and h["config_mode"] == "folder"
+    assert h["config_error"] == [] and h["auth"] is True and h["version"] == "1.0.0"
+    _write(cfg, collections="collections:\n  bad:\n    kinds: [rumour]\n")
+    h = _client(None).get("/v1/health").json()
+    assert h["config_error"] and h["status"] == "ok"
+    acts = _client("k-admin").get("/v1/activity").json()["activity"]
+    assert acts[0]["action"] == "config.refused"

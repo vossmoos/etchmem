@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>etchmem console</title>
+<style>
+  :root {
+    --ink: #10203a; --body: #2c3e50; --muted: #6b7a90; --faint: #9aa7b8;
+    --line: #dde4ec; --line-soft: #edf1f6; --accent: #1c3d6e; --accent-soft: #eef3fa;
+    --ok: #1d6f42; --ok-bg: #e9f5ee; --warn: #9a5b00; --warn-bg: #fdf3e3;
+    --bad: #a12a2a; --bad-bg: #fbecec; --grey-bg: #eff2f6; --paper: #fff; --page: #f4f6f9;
+    --instruction: #5b3b8c; --instruction-bg: #f1ecf9;
+    --experience: #0f6a73; --experience-bg: #e6f4f5;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { background: var(--page); }
+  body { font-family: "Helvetica Neue", Helvetica, Arial, "Segoe UI", sans-serif;
+         color: var(--body); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  a { color: var(--accent); }
+  [hidden] { display: none !important; }
+
+  header { background: var(--paper); border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; z-index: 5; }
+  .bar { max-width: 1240px; margin: 0 auto; padding: 0 24px; display: flex; align-items: center;
+         gap: 24px; min-height: 54px; flex-wrap: wrap; }
+  .wordmark { font-size: 17px; font-weight: 700; letter-spacing: .12em; color: var(--ink);
+              text-transform: uppercase; }
+  .wordmark small { font-weight: 400; letter-spacing: .14em; font-size: 10px; color: var(--muted);
+                    margin-left: 8px; }
+  nav { display: flex; gap: 2px; flex: 1; flex-wrap: wrap; }
+  nav button { background: none; border: 0; padding: 17px 12px 14px; cursor: pointer;
+               color: var(--muted); border-bottom: 3px solid transparent; }
+  nav button:hover { color: var(--ink); }
+  nav button.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
+  .count { display: inline-block; min-width: 18px; padding: 0 6px; margin-left: 5px;
+           border-radius: 9px; background: var(--warn-bg); color: var(--warn);
+           font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+  .who { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; }
+  .who b { color: var(--ink); }
+  .who a { cursor: pointer; margin-left: 10px; }
+
+  main { max-width: 1240px; margin: 0 auto; padding: 24px 24px 72px; }
+  h1 { font-size: 20px; color: var(--ink); margin-bottom: 4px; }
+  h2 { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted);
+       margin: 0 0 10px; font-weight: 700; }
+  h3 { font-size: 15px; color: var(--ink); }
+  .lede { color: var(--muted); margin-bottom: 20px; max-width: 760px; }
+  .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
+          padding: 16px 18px; margin-bottom: 14px; }
+  .cols { display: grid; grid-template-columns: 250px 1fr; gap: 20px; align-items: start; }
+  .two { display: grid; grid-template-columns: 1fr 400px; gap: 20px; align-items: start; }
+  @media (max-width: 900px) { .cols, .two { grid-template-columns: 1fr; } }
+
+  .btn { border: 1px solid var(--line); background: var(--paper); border-radius: 6px;
+         padding: 6px 12px; cursor: pointer; white-space: nowrap; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--ink); color: #fff; }
+  .btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .btn.small { padding: 2px 8px; font-size: 12px; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  input[type=text], input[type=password], input[type=search], select, textarea {
+    width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
+    background: var(--paper); }
+  input:focus, select:focus, textarea:focus, .btn:focus-visible, nav button:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px; }
+  textarea { min-height: 96px; resize: vertical; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
+  label small { font-weight: 400; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 140px; }
+  .right { margin-left: auto; }
+
+  .tag { display: inline-block; border-radius: 4px; padding: 1px 7px; font-size: 11px;
+         font-weight: 600; background: var(--grey-bg); color: var(--muted); white-space: nowrap; }
+  .tag.instruction { background: var(--instruction-bg); color: var(--instruction); }
+  .tag.experience { background: var(--experience-bg); color: var(--experience); }
+  .tag.ok { background: var(--ok-bg); color: var(--ok); }
+  .tag.warn { background: var(--warn-bg); color: var(--warn); }
+  .tag.bad { background: var(--bad-bg); color: var(--bad); }
+  .muted { color: var(--muted); } .faint { color: var(--faint); } .small { font-size: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .wrap { overflow-wrap: anywhere; }
+  .note { border-radius: 6px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px; }
+  .note.bad { background: var(--bad-bg); color: var(--bad); }
+  .note.warn { background: var(--warn-bg); color: var(--warn); }
+  .note.ok { background: var(--ok-bg); color: var(--ok); }
+  .note.info { background: var(--accent-soft); color: var(--accent); }
+  .empty { color: var(--faint); text-align: center; padding: 36px 12px; }
+
+  .side button { display: flex; width: 100%; justify-content: space-between; gap: 8px;
+                 background: none; border: 0; border-radius: 6px; padding: 7px 10px;
+                 cursor: pointer; text-align: left; }
+  .side button:hover { background: var(--line-soft); }
+  .side button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .side .n { color: var(--faint); font-variant-numeric: tabular-nums; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line); background: var(--paper); border-radius: 14px;
+          padding: 3px 12px; cursor: pointer; font-size: 13px; }
+  .chip.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+
+  .subject { border-top: 1px solid var(--line-soft); padding: 12px 0 4px; }
+  .subject:first-child { border-top: 0; padding-top: 0; }
+  .subject > .name { font-weight: 700; color: var(--ink); }
+  .belief { display: grid; grid-template-columns: 190px 1fr auto; gap: 12px; padding: 7px 8px;
+          border-radius: 6px; cursor: pointer; align-items: start; }
+  .belief:hover { background: var(--line-soft); }
+  .belief .p { color: var(--muted); }
+  .belief .v b { color: var(--ink); font-weight: 600; }
+  .belief .d { color: var(--body); display: block; }
+  @media (max-width: 700px) { .belief { grid-template-columns: 1fr; gap: 2px; } }
+
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+       color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  .scroll { overflow-x: auto; }
+
+  .item { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin: 10px 0; }
+  .item .text { color: var(--ink); }
+  .item .meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .item .acts { margin-top: 6px; display: flex; gap: 6px; }
+  blockquote { border-left: 3px solid var(--line); padding: 4px 12px; color: var(--body);
+               background: var(--line-soft); border-radius: 0 6px 6px 0; margin: 8px 0;
+               white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre { background: var(--ink); color: #e8eef7; border-radius: 6px; padding: 12px 14px;
+        font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px;
+        overflow: auto; }
+
+  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100%);
+            background: var(--paper); border-left: 1px solid var(--line); z-index: 20;
+            box-shadow: -12px 0 32px rgba(16,32,58,.12); padding: 20px 24px; overflow-y: auto; }
+  #drawer .close { float: right; }
+  #gate { max-width: 400px; margin: 12vh auto 0; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+           background: var(--ink); color: #fff; padding: 9px 16px; border-radius: 6px;
+           z-index: 30; max-width: 90vw; }
+</style>
+</head>
+<body>
+
+<header id="top" hidden>
+  <div class="bar">
+    <div class="wordmark">etchmem<small>console</small></div>
+    <nav id="nav"></nav>
+    <div class="who" id="who"></div>
+  </div>
+</header>
+
+<main>
+  <div id="gate" class="card" hidden>
+    <h1>etchmem console</h1>
+    <p class="lede" style="margin-bottom:8px">Enter the admin key or your UI token.</p>
+    <form id="gate-form">
+      <label for="gate-key">Key</label>
+      <input id="gate-key" type="password" autocomplete="off">
+      <div id="gate-msg" class="note bad" style="margin-top:12px" hidden></div>
+      <div class="row" style="margin-top:14px"><button class="btn primary">Open</button></div>
+    </form>
+  </div>
+  <div id="view"></div>
+</main>
+
+<aside id="drawer" hidden></aside>
+<div id="toast" hidden></div>
+
+<script>
+"use strict";
+// ── basics ───────────────────────────────────────────────────────────────
+const $ = (s, el) => (el || document).querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const when = t => t ? new Date(t * 1000).toLocaleString(undefined,
+  { dateStyle: "medium", timeStyle: "short" }) : "";
+const words = p => String(p || "").replace(/_/g, " ");
+const kindTag = k => `<span class="tag ${esc(k || "fact")}">${esc(k || "fact")}</span>`;
+const KEY = "etchmem_api_key";
+const getKey = () => { try { return sessionStorage.getItem(KEY) || ""; } catch { return ""; } };
+const setKey = k => { try { k ? sessionStorage.setItem(KEY, k) : sessionStorage.removeItem(KEY); } catch {} };
+
+const S = { me: null, tab: "knowledge", config: null, catalogue: null, inboxCount: 0,
+            k: { collection: "all", kind: "", scope: "", q: "", as: "" },
+            t: { agent: "", experience: false }, i: { type: "" } };
+
+class Denied extends Error {}
+async function call(path, { method = "GET", body, as, query } = {}) {
+  const url = new URL(path, window.location.href);
+  for (const [k, v] of Object.entries(query || {})) {
+    for (const x of [].concat(v)) if (x !== "" && x != null) url.searchParams.append(k, x);
+  }
+  const headers = {};
+  if (getKey()) headers["Authorization"] = "Bearer " + getKey();
+  if (as) headers["X-Etchmem-As-Agent"] = as;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const r = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (r.status === 401) throw new Denied("That key was not accepted.");
+  if (!r.ok) {
+    let detail = r.statusText;
+    try { const j = await r.json(); detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); } catch {}
+    throw new Error(detail);
+  }
+  return r.json();
+}
+let toastTimer;
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 4200);
+}
+async function guard(fn) {
+  try { return await fn(); }
+  catch (e) { if (e instanceof Denied) { signOut(e.message); } else { toast(e.message); } }
+}
+
+// ── sign-in ──────────────────────────────────────────────────────────────
+function signOut(msg) {
+  setKey(""); S.me = null;
+  $("#top").hidden = true; $("#view").innerHTML = ""; closeDrawer();
+  $("#gate").hidden = false;
+  $("#gate-msg").hidden = !msg; $("#gate-msg").textContent = msg || "";
+  $("#gate-key").value = ""; $("#gate-key").focus();
+}
+$("#gate-form").addEventListener("submit", e => { e.preventDefault(); setKey($("#gate-key").value.trim()); start(); });
+
+async function start() {
+  let me;
+  try { me = await call("v1/whoami"); }
+  catch (e) { return signOut(e instanceof Denied && !getKey() ? "" : e.message); }
+  if (me.kind === "agent") return signOut("This is an agent key. The console needs the admin key or a UI token.");
+  S.me = me;
+  $("#gate").hidden = true; $("#top").hidden = false;
+  await refreshShared();
+  show(location.hash.slice(1) || "knowledge");
+}
+async function refreshShared() {
+  const [config, inbox] = await Promise.all([call("v1/config"), call("v1/inbox", { query: { limit: 1 } })]);
+  S.config = config; S.inboxCount = inbox.total;
+  if (!S.t.agent && config.agents.length) S.t.agent = config.agents[0].name;
+  renderTop();
+}
+const TABS = [["knowledge", "Knowledge"], ["train", "Train"], ["inbox", "Inbox"],
+              ["agents", "Agents"], ["config", "Configuration"], ["activity", "Activity"]];
+function renderTop() {
+  $("#nav").innerHTML = TABS.map(([id, name]) =>
+    `<button data-tab="${id}" class="${S.tab === id ? "on" : ""}">${name}${
+      id === "inbox" && S.inboxCount ? `<span class="count">${S.inboxCount}</span>` : ""}${
+      id === "config" && S.config.error.length ? `<span class="count">!</span>` : ""}</button>`).join("");
+  const name = S.me.kind === "open" ? "no key set" : S.me.name;
+  $("#who").innerHTML = `<b>${esc(name)}</b> · config <span class="mono">${esc(S.config.version)}</span>` +
+    (S.me.kind === "open" ? "" : `<a data-act="signout">Sign out</a>`);
+}
+function show(tab) {
+  if (!TABS.some(([id]) => id === tab)) tab = "knowledge";
+  S.tab = tab; history.replaceState(null, "", "#" + tab);
+  renderTop(); closeDrawer();
+  $("#view").innerHTML = `<div class="empty">Loading…</div>`;
+  guard(VIEWS[tab]);
+}
+
+// ── Knowledge ────────────────────────────────────────────────────────────
+async function viewKnowledge() {
+  const k = S.k, as = k.as || undefined;
+  const cat = await call("v1/catalogue", { as });
+  if (!cat.collections.some(c => c.name === k.collection)) k.collection = (cat.collections[0] || {}).name || "";
+  const col = cat.collections.find(c => c.name === k.collection);
+  const data = col ? await call("v1/etches", { as, query: {
+    collection: k.collection, kind: k.kind, scope: k.scope, limit: 2000 } }) : { etches: [], total: 0 };
+  const q = k.q.trim().toLowerCase();
+  const rows = data.etches.filter(e => !q || [e.entity_name, e.property, e.current_value, e.narrative,
+    ...(e.details || []).map(d => d.detail)].join(" ").toLowerCase().includes(q));
+  const subjects = new Map();
+  for (const e of rows) {
+    const key = e.entity_name + "\u0000" + (e.scope || "");
+    if (!subjects.has(key)) subjects.set(key, { name: e.entity_name, type: e.entity_type, scope: e.scope, rows: [] });
+    subjects.get(key).rows.push(e);
+  }
+  const by = col ? col.by_kind : {};
+  const kinds = [["", "All", col ? col.total : 0], ["fact", "Facts", by.fact || 0],
+                 ["instruction", "Instructions", by.instruction || 0], ["experience", "Experience", by.experience || 0]];
+  $("#view").innerHTML = `
+    <h1>Knowledge</h1>
+    <p class="lede">What the company knows, by collection and kind. Only approved knowledge is listed here; proposals wait in the Inbox.</p>
+    ${k.as ? `<div class="note info">You see exactly what the agent <b>${esc(k.as)}</b> can read. <a data-act="k-as" data-v="" style="cursor:pointer">Back to the full view</a></div>` : ""}
+    <div class="cols">
+      <div class="card side">
+        <h2>Collections</h2>
+        ${cat.collections.map(c => `<button data-act="k-col" data-v="${esc(c.name)}" class="${c.name === k.collection ? "on" : ""}"
+            title="${esc(c.description)}"><span>${esc(c.name)}</span><span class="n">${c.total}</span></button>`).join("")
+          || `<div class="muted small">This agent reads no collection.</div>`}
+        <label for="k-as">View as</label>
+        <select id="k-as" data-change="k-as">
+          <option value="">Everything (admin)</option>
+          ${S.config.agents.filter(a => !a.unknown).map(a =>
+            `<option value="${esc(a.name)}" ${a.name === k.as ? "selected" : ""}>Agent: ${esc(a.name)}</option>`).join("")}
+        </select>
+      </div>
+      <div>
+        <div class="card">
+          <div class="row">
+            <div class="chips">${kinds.map(([v, n, c]) =>
+              `<button class="chip ${k.kind === v ? "on" : ""}" data-act="k-kind" data-v="${v}">${n} ${c}</button>`).join("")}</div>
+            <select class="right" style="width:160px" data-change="k-scope" aria-label="Scope">
+              <option value="">All scopes</option>
+              ${cat.scopes.map(s => `<option ${s.scope === k.scope ? "selected" : ""}>${esc(s.scope)}</option>`).join("")}
+            </select>
+            <input type="search" style="width:180px" placeholder="Filter…" value="${esc(k.q)}" data-input="k-q" aria-label="Filter">
+          </div>
+          ${col && col.description ? `<p class="muted small" style="margin-top:10px">${esc(col.description)}</p>` : ""}
+        </div>
+        <div class="card" id="k-list">
+          ${subjects.size ? [...subjects.values()].map(s => `
+            <div class="subject">
+              <div class="name">${esc(s.name)} <span class="tag">${esc(s.type || "subject")}</span>
+                <span class="faint small">${esc(s.scope || "")}</span></div>
+              ${s.rows.map(factRow).join("")}
+            </div>`).join("") : `<div class="empty">Nothing here${q ? " matches the filter" : " yet"}.</div>`}
+          ${data.total > data.etches.length ? `<p class="muted small">Showing ${data.etches.length} of ${data.total}. Narrow by scope or kind.</p>` : ""}
+        </div>
+      </div>
+    </div>`;
+}
+function factRow(e) {
+  const active = (e.values || []).filter(v => v.active !== false);
+  const detail = Object.fromEntries((e.details || []).map(d => [String(d.value).toLowerCase(), d.detail]));
+  const vals = active.length > 1 ? active.map(v => v.value) : [e.current_value];
+  return `<div class="belief" data-act="open" data-v="${esc(e.id)}" tabindex="0">
+    <div class="p">${esc(words(e.property))}</div>
+    <div class="v wrap">${vals.map(v => `<div><b>${esc(v)}</b>${
+      detail[String(v).toLowerCase()] ? `<span class="d">${esc(detail[String(v).toLowerCase()])}</span>` : ""}</div>`).join("")}</div>
+    <div>${kindTag(e.kind)} ${e.status === "contested" ? `<span class="tag warn">contested</span>` : ""}</div>
+  </div>`;
+}
+
+async function openEtch(id) {
+  const d = $("#drawer"); d.hidden = false; d.innerHTML = `<div class="empty">Loading…</div>`;
+  await guard(async () => {
+    const x = await call(`v1/etch/${encodeURIComponent(id)}/dossier`);
+    const e = x.etch, active = (e.values || []).filter(v => v.active !== false);
+    const vals = active.length ? active.map(v => v.value) : [e.current_value];
+    d.innerHTML = `
+      <button class="btn small close" data-act="close">Close</button>
+      <h2>${esc(e.scope || "")}</h2>
+      <h1>${esc(e.entity_name)}</h1>
+      <p class="muted">${esc(words(e.property))} ${kindTag(S.config.properties.find(p => p.name === e.property)?.kind)}
+        <span class="tag ${e.status === "contested" ? "warn" : "ok"}">${esc(e.status)}</span>
+        <span class="small">v${e.version} · confidence ${Math.round(e.confidence * 100)}%</span></p>
+      <p style="margin:12px 0">${esc(e.narrative)}</p>
+      <h2 style="margin-top:18px">In force</h2>
+      ${vals.map(v => {
+        const det = (e.details || []).find(x => String(x.value).toLowerCase() === String(v).toLowerCase());
+        return `<div class="item"><div class="text"><b>${esc(v)}</b></div>
+          ${det ? `<div class="wrap">${esc(det.detail)}</div>` : ""}
+          <div class="acts"><button class="btn small danger" data-act="retire" data-etch="${esc(e.id)}" data-v="${esc(v)}">Retire</button></div></div>`;
+      }).join("")}
+      <h2 style="margin-top:18px">Stated by</h2>
+      ${x.claims.map(c => `<div class="item"><div class="text">${c.polarity === "asserted" ? "" : `<span class="tag bad">${esc(c.polarity)}</span> `}${esc(c.value)}</div>
+        <div class="meta">${c.sources.map(esc).join(", ")} · ${c.evidence_signal_ids.length} signal${c.evidence_signal_ids.length === 1 ? "" : "s"} · ${when(c.event_time)}</div></div>`).join("")}
+      <h2 style="margin-top:18px">Source texts</h2>
+      ${x.signals_omitted ? `<p class="muted small">Hidden: anonymization is on.</p>` :
+        x.signals.slice(0, 8).map(s => `<blockquote>${esc(s.content.slice(0, 600))}${s.content.length > 600 ? "…" : ""}
+          <div class="meta small muted">${esc(s.source)} · ${when(s.occurred_at || s.created_at)}</div></blockquote>`).join("") || `<p class="muted small">None kept.</p>`}
+      <h2 style="margin-top:18px">History</h2>
+      <div class="scroll"><table>${x.versions.slice().reverse().map(v => `<tr><td class="mono">v${v.version}</td>
+        <td class="wrap">${esc(v.current_value)}</td><td class="small muted">${when(v.created_at)}</td></tr>`).join("")}</table></div>
+      <p class="mono faint wrap" style="margin-top:14px">${esc(e.id)}</p>`;
+  });
+}
+function closeDrawer() { $("#drawer").hidden = true; }
+
+// ── Train ────────────────────────────────────────────────────────────────
+function writableKinds() { return S.config.properties.filter(p => p.kind !== "fact"); }
+async function viewTrain() {
+  const agents = S.config.agents.filter(a => !a.unknown), t = S.t;
+  const agent = agents.find(a => a.name === t.agent);
+  const kinds = t.experience ? "instruction,experience" : "instruction";
+  const brief = await call("v1/brief", { as: agent ? agent.name : undefined, query: { kind: kinds } });
+  S.brief = brief;
+  const cols = agent ? S.config.collections.filter(c => agent.reads.includes(c.name)) : [];
+  const scopes = [...new Set([
+    ...cols.filter(c => !c.kinds.length || c.kinds.includes("instruction")).flatMap(c => c.scopes),
+    ...brief.sections.map(s => s.scope)])].filter(s => s && !/[*?\[]/.test(s));
+  const props = writableKinds();
+  $("#view").innerHTML = `
+    <h1>Train</h1>
+    <p class="lede">Write what an agent must follow. What you save here is in force at once, carries your name, and reaches the agent the next time it loads its brief.</p>
+    <div class="card row">
+      <div class="grow" style="max-width:300px">
+        <select data-change="t-agent" aria-label="Agent">
+          <option value="">All agents (every instruction)</option>
+          ${agents.map(a => `<option ${a.name === t.agent ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="muted small grow">${agent
+        ? `${esc(agent.description || "")} Reads: ${agent.reads.map(r => `<span class="tag">${esc(r)}</span>`).join(" ") || "nothing"}`
+        : "Choose an agent to see and edit exactly what it is told."}</div>
+      <label style="margin:0" class="row"><input type="checkbox" data-change="t-exp" ${t.experience ? "checked" : ""}> also show experience</label>
+    </div>
+    ${props.length ? "" : `<div class="note warn">No property of kind <b>instruction</b> or <b>experience</b> is declared yet. Add one under <span class="mono">ext/</span> in the configuration, for example <span class="mono">- name: messaging_rule</span> with <span class="mono">kind: instruction</span>.</div>`}
+    <div class="two">
+      <div class="card">
+        <div class="row"><h2 style="margin:0">${agent ? `What ${esc(agent.name)} is told` : "All instructions"}</h2>
+          <span class="right mono faint" title="Changes exactly when the content does">brief ${esc(brief.version)} · ${brief.count} item${brief.count === 1 ? "" : "s"}</span></div>
+        ${brief.sections.map(s => `
+          <div class="subject" style="margin-top:12px">
+            <div class="name">${esc(s.subject)} <span class="faint small">${esc(s.scope || "")}</span></div>
+            ${s.items.map((i, n) => `<div class="item">
+              <div class="text wrap">${i.text && i.text.startsWith(i.label) ? esc(i.text)
+                : `<b>${esc(i.label)}</b>${i.text ? `<div>${esc(i.text)}</div>` : ""}`}</div>
+              <div class="meta">${esc(words(i.property))} · ${kindTag(i.kind)}
+                <span class="tag ${i.origin === "learned" ? "" : "ok"}">${esc(i.origin)}</span>
+                ${i.contested ? `<span class="tag warn">disputed</span>` : ""}</div>
+              <div class="acts">
+                <button class="btn small" data-act="t-edit" data-s="${esc(s.subject_id)}" data-n="${n}">Edit</button>
+                <button class="btn small danger" data-act="retire" data-etch="${esc(i.etch_id)}" data-v="${esc(i.label)}">Remove</button>
+              </div></div>`).join("")}
+          </div>`).join("") || `<div class="empty">Nothing yet. Write the first instruction on the right.</div>`}
+      </div>
+      <div>
+        <form class="card" id="t-form">
+          <h2 id="t-title">New instruction</h2>
+          <label for="t-subject">About <small>— the topic, product or task it applies to</small></label>
+          <input id="t-subject" type="text" list="t-subjects" placeholder="e.g. Cold outreach" required>
+          <datalist id="t-subjects">${[...new Set(brief.sections.map(s => s.subject))].map(s => `<option value="${esc(s)}">`).join("")}</datalist>
+          <div class="row">
+            <div class="grow"><label for="t-prop">Type</label>
+              <select id="t-prop">${props.map(p => `<option value="${esc(p.name)}" title="${esc(p.description)}">${esc(words(p.name))} (${esc(p.kind)})</option>`).join("")}</select></div>
+            <div class="grow"><label for="t-scope">Scope</label>
+              <input id="t-scope" type="text" list="t-scopes" value="${esc(scopes[0] || "")}" required>
+              <datalist id="t-scopes">${scopes.map(s => `<option value="${esc(s)}">`).join("")}</datalist></div>
+          </div>
+          <label for="t-text">Instruction</label>
+          <textarea id="t-text" placeholder="Write it as you would tell a new colleague." required></textarea>
+          <label for="t-label">Short name <small>— optional, taken from the text when empty</small></label>
+          <input id="t-label" type="text">
+          <input id="t-old" type="hidden"><input id="t-old-etch" type="hidden">
+          <div class="row" style="margin-top:14px">
+            <button class="btn primary" ${props.length ? "" : "disabled"}>Save</button>
+            <button class="btn" type="button" data-act="t-reset">Clear</button>
+          </div>
+        </form>
+        <form class="card" id="t-free">
+          <h2>Or paste text to learn from</h2>
+          <p class="muted small">Notes, a guideline, a transcript. etchmem reads it, files what it finds under the right subjects, and merges it with what is known. It appears after the next worker run.</p>
+          <label for="f-scope">Scope</label>
+          <input id="f-scope" type="text" list="t-scopes" value="${esc(scopes[0] || "")}" required>
+          <label for="f-text">Text</label>
+          <textarea id="f-text" required></textarea>
+          <div class="row" style="margin-top:14px"><button class="btn">Learn from text</button></div>
+        </form>
+        ${agent ? `<form class="card" id="t-test">
+          <h2>Ask as ${esc(agent.name)}</h2>
+          <div class="row"><input class="grow" id="q-text" type="search" placeholder="What would the agent find for…" required>
+            <button class="btn">Recall</button></div>
+          <div id="q-out"></div>
+        </form>` : ""}
+        <div class="card">
+          <div class="row"><h2 style="margin:0">Brief as text</h2><button class="btn small right" data-act="copy-brief">Copy</button></div>
+          <pre style="margin-top:10px">${esc(brief.text || "(empty)")}</pre>
+        </div>
+      </div>
+    </div>`;
+}
+function resetTrainForm() {
+  for (const id of ["t-subject", "t-text", "t-label", "t-old", "t-old-etch"]) $("#" + id).value = "";
+  $("#t-title").textContent = "New instruction";
+}
+function editInstruction(subjectId, n) {
+  const s = S.brief.sections.find(x => x.subject_id === subjectId), i = s.items[n];
+  $("#t-subject").value = s.subject; $("#t-scope").value = s.scope || "";
+  $("#t-prop").value = i.property; $("#t-label").value = i.label; $("#t-text").value = i.text || i.label;
+  $("#t-old").value = i.label; $("#t-old-etch").value = i.etch_id;
+  $("#t-title").textContent = "Edit instruction";
+  $("#t-text").focus();
+}
+async function saveInstruction() {
+  const body = { scope: $("#t-scope").value.trim(), subject: $("#t-subject").value.trim(),
+                 property: $("#t-prop").value, text: $("#t-text").value.trim(),
+                 value: $("#t-label").value.trim() || null };
+  const old = $("#t-old").value, oldEtch = $("#t-old-etch").value;
+  const out = await call("v1/train", { method: "POST", body });
+  // An edit replaces: the earlier wording leaves force unless it kept its name.
+  const kept = out.etch_id === oldEtch && body.value && body.value.toLowerCase() === old.toLowerCase();
+  if (old && !kept) await call("v1/retire", { method: "POST", body: { etch_id: oldEtch, value: old, note: "edited" } });
+  await refreshShared(); await viewTrain();
+  const agent = S.t.agent;
+  const seen = S.brief.sections.some(s => s.items.some(i => i.etch_id === out.etch_id));
+  toast(seen || !agent ? "Saved. In force now."
+    : `Saved, but ${agent} does not read it: no collection of this agent covers scope "${body.scope}" for this kind.`);
+}
+
+// ── Inbox ────────────────────────────────────────────────────────────────
+const INBOX_TYPES = { candidate: "Proposed", contested: "Disputed", conflict: "Contradictions", stale: "Not confirmed lately" };
+async function viewInbox() {
+  const all = await call("v1/inbox", { query: { limit: 500 } });
+  S.inboxCount = all.total; renderTop();
+  const items = all.items.filter(i => !S.i.type || i.type === S.i.type);
+  $("#view").innerHTML = `
+    <h1>Inbox</h1>
+    <p class="lede">What waits for a decision. Agents do not see a proposed value until it is approved; a rejected value stays out, also when it is stated again.</p>
+    <div class="card chips">
+      <button class="chip ${S.i.type ? "" : "on"}" data-act="i-type" data-v="">All ${all.total}</button>
+      ${Object.entries(INBOX_TYPES).map(([t, n]) => `<button class="chip ${S.i.type === t ? "on" : ""}" data-act="i-type" data-v="${t}">${n} ${all.counts[t] || 0}</button>`).join("")}
+    </div>
+    ${items.map(inboxCard).join("") || `<div class="card empty">Nothing waits for you.</div>`}`;
+}
+function inboxCard(i) {
+  const head = `<div class="row"><h3>${esc(i.entity_name)}</h3><span class="muted">${esc(words(i.property))}</span>
+    ${kindTag(i.kind)}<span class="tag">${esc(INBOX_TYPES[i.type])}</span>
+    <span class="right faint small">${esc(i.scope || "")} · ${when(i.created_at)}</span></div>`;
+  if (i.type === "candidate") return `<div class="card">${head}
+    <div class="item"><div class="text wrap">${i.polarity === "asserted" ? "" : `<span class="tag bad">${esc(i.polarity)}</span> `}<b>${esc(i.value)}</b>${i.detail ? `<div>${esc(i.detail)}</div>` : ""}</div>
+      <div class="meta">from ${i.sources.map(esc).join(", ")} · ${i.signals} signal${i.signals === 1 ? "" : "s"} · ${esc(i.reason)}</div></div>
+    ${i.quote && i.quote.excerpt ? `<blockquote>${esc(i.quote.excerpt)}</blockquote>` : ""}
+    ${i.current ? `<p class="muted small">In force now: <b>${esc(i.current.value)}</b></p>` : `<p class="muted small">Nothing is in force for this yet.</p>`}
+    <div class="row" style="margin-top:10px">
+      <button class="btn primary" data-act="review" data-v="approve" data-id="${esc(i.id)}">Approve</button>
+      <button class="btn danger" data-act="review" data-v="reject" data-id="${esc(i.id)}">Reject</button>
+    </div></div>`;
+  if (i.type === "conflict") return `<div class="card">${head}
+    <p class="muted small">${esc(i.reason)}</p>
+    ${[i.a, i.b].map(x => `<div class="item"><div class="text wrap"><b>${esc(x.value)}</b><div>${esc(x.text)}</div></div>
+      <div class="acts"><button class="btn small danger" data-act="retire" data-etch="${esc(i.etch_id)}" data-v="${esc(x.value)}">Retire this one</button></div></div>`).join("")}
+    </div>`;
+  return `<div class="card">${head}
+    <div class="item"><div class="text wrap"><b>${esc(i.value)}</b></div><div class="meta">${esc(i.reason)}</div></div>
+    ${i.narrative ? `<p class="small">${esc(i.narrative)}</p>` : ""}
+    <div class="row" style="margin-top:10px"><button class="btn" data-act="open" data-v="${esc(i.id)}">Open</button></div></div>`;
+}
+
+// ── Agents ───────────────────────────────────────────────────────────────
+async function viewAgents() {
+  const c = S.config, cat = await call("v1/catalogue");
+  const totals = Object.fromEntries(cat.collections.map(x => [x.name, x]));
+  const mcp = new URL("v1/mcp", window.location.href).toString();
+  $("#view").innerHTML = `
+    <h1>Agents</h1>
+    <p class="lede">Who may read and write what. This is defined in <span class="mono">agents.yaml</span> and <span class="mono">collections.yaml</span> in the configuration, not here; keys are environment variables on the server.</p>
+    <div class="card scroll"><table>
+      <tr><th>Agent</th><th>Reads</th><th>Writes to</th><th>Key</th><th></th></tr>
+      ${c.agents.map(a => `<tr>
+        <td><b>${esc(a.name)}</b><div class="muted small">${esc(a.description)}</div></td>
+        <td>${a.reads.map(r => `<span class="tag">${esc(r)}</span>`).join(" ") || `<span class="faint">nothing</span>`}</td>
+        <td>${a.writes ? `${esc(a.writes.scope)} <span class="faint small">as ${esc(a.writes.source)}</span>` : `<span class="faint">read-only</span>`}</td>
+        <td>${a.unknown ? `<span class="tag bad">key set, agent not declared</span>` : a.has_key ? `<span class="tag ok">set</span>` : `<span class="tag warn">not set</span>`}</td>
+        <td class="row">${a.unknown ? "" : `<button class="btn small" data-act="k-as" data-v="${esc(a.name)}">Preview</button>
+          <button class="btn small" data-act="go-train" data-v="${esc(a.name)}">Train</button>`}</td></tr>`).join("")
+        || `<tr><td colspan="5" class="empty">No agent is declared. Without agents.yaml only the admin key works.</td></tr>`}
+    </table></div>
+    <h2 style="margin-top:22px">Collections</h2>
+    <div class="card scroll"><table>
+      <tr><th>Collection</th><th>Scopes</th><th>Kinds</th><th>Properties</th><th>Beliefs</th></tr>
+      <tr><td><b>all</b><div class="muted small">Everything in memory.</div></td><td>any</td><td>any</td><td>any</td><td>${(totals.all || {}).total ?? ""}</td></tr>
+      ${c.collections.map(x => `<tr><td><b>${esc(x.name)}</b><div class="muted small">${esc(x.description)}</div></td>
+        <td>${x.scopes.map(esc).join(", ") || "any"}</td><td>${x.kinds.map(kindTag).join(" ") || "any"}</td>
+        <td>${x.properties.map(esc).join(", ") || "any"}</td><td>${(totals[x.name] || {}).total ?? ""}</td></tr>`).join("")}
+    </table></div>
+    <h2 style="margin-top:22px">Connecting an agent</h2>
+    <div class="card">
+      <p>MCP (streamable HTTP), six tools: <span class="mono">brief, recall, know, associate, remember, record</span>.</p>
+      <pre style="margin-top:10px">${esc(`URL            ${mcp}\nAuthorization  Bearer <the agent's key>`)}</pre>
+      <p class="muted small" style="margin-top:10px">Create a key with <span class="mono">python -m app.cli keygen &lt;agent&gt;</span> and set it as <span class="mono">ETCHMEM_AGENT__&lt;NAME&gt;__KEY</span> on the server.</p>
+    </div>
+    <h2 style="margin-top:22px">People</h2>
+    <div class="card">${c.operators.map(o => `<span class="tag">${esc(o)}</span>`).join(" ") ||
+      `<span class="muted">No UI token is set (<span class="mono">ETCHMEM_UI_TOKEN__&lt;NAME&gt;</span>); the admin key is used.</span>`}
+      ${c.auth ? "" : `<div class="note warn" style="margin:12px 0 0">No key of any kind is set: this server is open to everyone who can reach it.</div>`}</div>`;
+}
+
+// ── Configuration ────────────────────────────────────────────────────────
+async function viewConfig() {
+  const c = S.config = await call("v1/config"); renderTop();
+  const src = c.mode === "git" ? `Git repository ${esc(c.repo.url)} @ ${esc(c.repo.ref)}${c.repo.path ? " / " + esc(c.repo.path) : ""}`
+    : c.mode === "folder" ? `Folder ${esc(c.dir)}` : "No configuration folder: only the ext folder is read (as before 0.6)";
+  $("#view").innerHTML = `
+    <h1>Configuration</h1>
+    <p class="lede">Vocabulary, collections and agents are read from outside etchmem and take effect without a restart. Change them in the folder or the repository; this page only shows what is in force.</p>
+    ${c.error.length ? `<div class="note bad"><b>The newest change was refused; the last good configuration stays in force.</b><ul style="margin:6px 0 0 18px">${c.error.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
+    ${c.warnings.length ? `<div class="note warn"><ul style="margin-left:18px">${c.warnings.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
+    ${c.repo && c.repo.error ? `<div class="note bad">Repository: ${esc(c.repo.error)}</div>` : ""}
+    <div class="card row">
+      <div><h2>In force</h2><div class="mono">${esc(c.version)}</div></div>
+      <div class="grow"><h2>Source</h2><div class="wrap">${src}</div></div>
+      <div><h2>Loaded</h2><div>${when(c.loaded_at)}</div>${c.repo && c.repo.synced_at ? `<div class="muted small">pulled ${when(c.repo.synced_at)}, every ${c.repo.every_seconds}s</div>` : ""}</div>
+      <button class="btn" data-act="reload">Reload now</button>
+    </div>
+    <h2 style="margin-top:22px">Properties</h2>
+    <div class="card scroll"><table>
+      <tr><th>Property</th><th>Kind</th><th>New values</th><th>Domain</th><th>Description</th></tr>
+      ${c.properties.map(p => `<tr><td class="mono">${esc(p.name)}</td><td>${kindTag(p.kind)}</td>
+        <td>${p.review === "required" ? `<span class="tag warn">need approval</span>`
+          : (p.auto_min_sources > 1 || p.auto_min_signals > 1) ? `<span class="tag">used after ${[p.auto_min_sources > 1 ? p.auto_min_sources + " sources" : "", p.auto_min_signals > 1 ? p.auto_min_signals + " signals" : ""].filter(Boolean).join(" and ")}</span>` : `<span class="tag ok">used at once</span>`}</td>
+        <td>${esc(p.domain)}</td><td class="muted wrap">${esc(p.description)}</td></tr>`).join("")
+        || `<tr><td colspan="5" class="empty">No property is declared; everything is an open-vocabulary fact.</td></tr>`}
+    </table></div>
+    <h2 style="margin-top:22px">Sources</h2>
+    <div class="card scroll"><table>
+      <tr><th>Source</th><th>Trust</th><th>May approve</th></tr>
+      ${c.sources.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.trust ?? ""}</td><td>${s.approves ? "yes" : ""}</td></tr>`).join("")}
+      <tr><td class="mono">maintainer:*</td><td></td><td>yes <span class="muted small">— what people write under Train</span></td></tr>
+    </table></div>`;
+}
+
+// ── Activity ─────────────────────────────────────────────────────────────
+async function viewActivity() {
+  const a = await call("v1/activity", { query: { limit: 300 } });
+  $("#view").innerHTML = `
+    <h1>Activity</h1>
+    <p class="lede">Who trained, approved, rejected or retired what, and which configuration loaded.</p>
+    <div class="card scroll"><table>
+      <tr><th>When</th><th>Who</th><th>What</th><th>On</th></tr>
+      ${a.activity.map(x => `<tr><td class="small" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.actor)}</td>
+        <td><span class="tag ${x.action.endsWith("refused") || x.action.endsWith("reject") ? "bad" : ""}">${esc(x.action)}</span></td>
+        <td class="mono wrap">${esc(x.target)}${x.detail && x.detail.problems ? `<div class="small" style="color:var(--bad)">${x.detail.problems.map(esc).join("<br>")}</div>` : ""}</td></tr>`).join("")
+        || `<tr><td colspan="4" class="empty">Nothing yet.</td></tr>`}
+    </table></div>`;
+}
+
+const VIEWS = { knowledge: viewKnowledge, train: viewTrain, inbox: viewInbox,
+                agents: viewAgents, config: viewConfig, activity: viewActivity };
+
+// ── events ───────────────────────────────────────────────────────────────
+const ACTIONS = {
+  signout: () => signOut(""),
+  close: closeDrawer,
+  open: el => openEtch(el.dataset.v),
+  "k-col": el => { S.k.collection = el.dataset.v; S.k.kind = ""; guard(viewKnowledge); },
+  "k-kind": el => { S.k.kind = el.dataset.v; guard(viewKnowledge); },
+  "k-as": el => { S.k.as = el.dataset.v; S.k.collection = "all"; S.k.scope = ""; show("knowledge"); },
+  "go-train": el => { S.t.agent = el.dataset.v; show("train"); },
+  "i-type": el => { S.i.type = el.dataset.v; guard(viewInbox); },
+  "t-edit": el => editInstruction(el.dataset.s, Number(el.dataset.n)),
+  "t-reset": resetTrainForm,
+  "copy-brief": () => navigator.clipboard.writeText(S.brief.text || "").then(() => toast("Copied."), () => toast("Copy is not available here.")),
+  reload: () => guard(async () => { await call("v1/config/reload", { method: "POST" }); await viewConfig(); toast("Configuration re-read."); }),
+  review: el => guard(async () => {
+    const note = el.dataset.v === "reject" ? window.prompt("Why? (optional, no personal data)") : "";
+    if (note === null) return;
+    const out = await call(`v1/review/${encodeURIComponent(el.dataset.id)}`, { method: "POST", body: { decision: el.dataset.v, note: note || null } });
+    toast(el.dataset.v === "approve" ? (out.refold === "done" ? "Approved. In force now." : "Approved. It joins on the next worker run.") : "Rejected. It stays out.");
+    await viewInbox();
+  }),
+  retire: el => guard(async () => {
+    if (!window.confirm(`Take "${el.dataset.v}" out of force? Agents stop seeing it. Its history is kept.`)) return;
+    await call("v1/retire", { method: "POST", body: { etch_id: el.dataset.etch, value: el.dataset.v } });
+    toast("Retired."); closeDrawer(); await refreshShared(); await VIEWS[S.tab]();
+  }),
+};
+document.addEventListener("click", e => {
+  const tab = e.target.closest("[data-tab]");
+  if (tab) return show(tab.dataset.tab);
+  const el = e.target.closest("[data-act]");
+  if (el && ACTIONS[el.dataset.act]) { e.preventDefault(); ACTIONS[el.dataset.act](el); }
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeDrawer();
+  if (e.key === "Enter" && e.target.matches(".belief")) openEtch(e.target.dataset.v);
+});
+document.addEventListener("change", e => {
+  const c = e.target.dataset.change;
+  if (c === "k-as") { S.k.as = e.target.value; S.k.collection = "all"; S.k.scope = ""; guard(viewKnowledge); }
+  if (c === "k-scope") { S.k.scope = e.target.value; guard(viewKnowledge); }
+  if (c === "t-agent") { S.t.agent = e.target.value; guard(viewTrain); }
+  if (c === "t-exp") { S.t.experience = e.target.checked; guard(viewTrain); }
+});
+let typing;
+document.addEventListener("input", e => {
+  if (e.target.dataset.input !== "k-q") return;
+  S.k.q = e.target.value; clearTimeout(typing);
+  typing = setTimeout(async () => {
+    await guard(viewKnowledge);
+    const box = $('[data-input="k-q"]'); if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+  }, 250);
+});
+document.addEventListener("submit", e => {
+  const id = e.target.id;
+  if (!["t-form", "t-free", "t-test"].includes(id)) return;
+  e.preventDefault();
+  if (id === "t-form") guard(saveInstruction);
+  if (id === "t-free") guard(async () => {
+    await call("v1/train", { method: "POST", body: { mode: "text", scope: $("#f-scope").value.trim(), text: $("#f-text").value.trim() } });
+    $("#f-text").value = ""; toast("Accepted. It is read on the next worker run.");
+  });
+  if (id === "t-test") guard(async () => {
+    const r = await call("v1/recall", { method: "POST", as: S.t.agent, body: { query: $("#q-text").value, top_k: 6, include_signals: false, quotes: "ref" } });
+    $("#q-out").innerHTML = r.results.map(h => `<div class="item"><div class="text wrap"><b>${esc(h.entity_name)}</b> · ${esc(words(h.property))}: ${esc(h.value)}</div>
+      <div class="meta">${kindTag(h.kind)} score ${h.score.toFixed(2)}</div></div>`).join("") || `<p class="muted small" style="margin-top:10px">The agent finds nothing for this.</p>`;
+  });
+});
+
+window.addEventListener("hashchange", () => {
+  const tab = location.hash.slice(1);
+  if (S.me && tab !== S.tab) show(tab);
+});
+
+start();
+</script>
+</body>
+</html>

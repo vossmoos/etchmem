@@ -1,0 +1,23 @@
+# Which agent reads which collections, and where its deposits go.
+#
+#   reads    collections (see collections.yaml); `all` = everything.
+#   writes   scope: where its remember/record deposits go;
+#            source: the writer name stamped on them (default: the agent's name).
+#            Left out = the agent cannot write.
+#
+# Keys are NOT set here. For each agent set ETCHMEM_AGENT__<NAME>__KEY in
+# etchmem's environment (dashes become underscores: ebdr-agent → EBDR_AGENT).
+agents:
+  ebdr:
+    description: Special purpose. Writes outbound messages; knows products and the outreach playbook, nothing else.
+    reads: [outreach-playbook, product-facts]
+    writes: {scope: outreach, source: ebdr}
+
+  assistant:
+    description: General purpose. Reads everything.
+    reads: [all]
+    writes: {scope: general}
+
+  support-bot:
+    description: Answers support questions; read-only.
+    reads: [support-knowledge, product-facts]

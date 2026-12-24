@@ -1,0 +1,39 @@
+# What an outbound (eBDR) agent needs to write messages.
+#
+# kind:
+#   fact         what is true about a subject (the default)
+#   instruction  what agents must do. New values need a person's approval
+#                unless a maintainer wrote them (Train in the console).
+#   experience   what worked or failed. Used at once; `auto_min_signals`
+#                raises the bar, `review: required` puts a person in between.
+#
+# instruction and experience hold several values per subject, compare them by
+# meaning (a restated rule is the same rule) and keep the full wording.
+domain: outreach
+properties:
+  - name: messaging_rule
+    kind: instruction
+    description: A rule for how outreach messages are written (tone, length, structure, what never to say).
+    stale_after_days: 180
+
+  - name: angle_guidance
+    kind: instruction
+    description: Which angle to open with for a segment or persona, and when.
+
+  - name: enrichment_priority
+    kind: instruction
+    description: Which enriched data about a lead to use first, and which to ignore.
+
+  - name: worked_pattern
+    kind: experience
+    description: An approach that got a reply or a meeting.
+    auto_min_signals: 2
+
+  - name: avoid_pattern
+    kind: experience
+    description: An approach that failed or annoyed the recipient.
+    auto_min_signals: 2
+
+  - name: objection
+    kind: experience
+    description: An objection a prospect raised, and what answered it.

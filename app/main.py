@@ -79,7 +79,7 @@ _worker: WorkerLoop | None = None
 
 API_PREFIX = "/v1"
 # Probes, and the UI pages themselves (they hold no data; their API calls carry the key).
-_OPEN_PATHS = {"/health", f"{API_PREFIX}/health", "/ui", "/explorer"}
+_OPEN_PATHS = {"/health", f"{API_PREFIX}/health", "/", "/ui", "/explorer"}
 
 
 def get_service() -> MemoryService:
@@ -93,11 +93,20 @@ def _on_config(event: str, version: str, problems: list[str]) -> None:
     if _service is None:
         return
     try:
+        if event == "loaded":
+            # A restart re-reads the same configuration: not worth an entry.
+            rows, _ = _service.stores.right.list_activity(limit=100)
+            last = next((r for r in rows if r["action"].startswith("config.")), None)
+            if last and last["action"] == "config.loaded" and last["target"] == version:
+                return
         _service.stores.right.add_activity(
             "config", f"config.{event}", version,
             {"problems": problems[:20]} if problems else {})
     except Exception:
         log.exception("could not record the configuration event")
+
+
+stream.on_change(_on_config)
 
 
 async def _follow_config(stop: asyncio.Event) -> None:
@@ -126,7 +135,6 @@ async def lifespan(app: FastAPI):
     if settings.config_repo:
         await asyncio.to_thread(stream.sync_git)
     _service = MemoryService()
-    stream.on_change(_on_config)
     snap = stream.current()
     _on_config("loaded", snap.version, [])
     if settings.worker_enabled:
@@ -591,6 +599,11 @@ if settings.ui_enabled:
     from fastapi.responses import FileResponse
 
     _STATIC = Path(__file__).parent / "static"
+
+    @app.get("/", include_in_schema=False)
+    def root():
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("ui")
 
     @app.get("/ui", include_in_schema=False)
     def ui() -> FileResponse:

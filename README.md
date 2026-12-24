@@ -38,8 +38,14 @@ and which patterns it knows.
 
 Backed by **PostgreSQL + pgvector** (or embedded **DuckDB** with zero setup)
 and a **Pydantic AI** model cascade. One process, one `docker compose up`, a
-REST API **and an MCP interface** (same operations as tools at `/v1/mcp`),
-optionally behind an API key.
+REST API **and an MCP interface** (six agent tools at `/v1/mcp`), a built-in
+console, and one key per agent.
+
+**1.0 Community Edition** adds governance on top of consolidation: kinds of
+knowledge (facts, instructions, experience), collections that decide what each
+agent may read, review of proposed knowledge before agents use it, and a
+console where people train agents by writing instructions directly. See
+[Governed knowledge](#governed-knowledge-10-community-edition).
 
 See [TODO.md](TODO.md) for the product vision and planned capabilities.
 
@@ -117,13 +123,166 @@ Each model is a Pydantic-AI model string, swapped via one env var
 what a record is about, whether it states a fact, whether two wordings are the
 same fact — is a model's; the code only counts and compares identities.
 
+## Governed knowledge (1.0 Community Edition)
+
+### Configuration is a separate stream
+
+Vocabulary, collections and agents live in one folder **outside the etchmem
+image**. You change that folder (or the Git repository behind it), never
+etchmem itself:
+
+```
+config/
+  ext/*.yaml          vocabulary: properties with their kind, subject types, sources
+  collections.yaml    saved views over the knowledge
+  agents.yaml         which agent reads which collections, and where it writes
+```
+
+- **Default: a folder.** `ETCHMEM_CONFIG_DIR` (default `./config`, `/config`
+  in the image). Start from [`config.example/`](config.example/).
+- **Option: a Git repository.** Set `ETCHMEM_CONFIG_REPO` (plus `_REF`,
+  `_REPO_PATH`, `_TOKEN` for a private one). etchmem clones it and pulls every
+  `ETCHMEM_CONFIG_SYNC_SECONDS`.
+- A changed file takes effect **without a restart**.
+- A change is validated **as a whole**. If anything is wrong, all of it is
+  refused, the last good configuration stays in force, and `/health`, the
+  console and the activity log say why.
+- `python -m app.cli validate ./config` runs the same check; use it in the
+  configuration repository's CI.
+- `/health` reports the version in force (the Git commit, or a hash of the files).
+
+Without a configuration folder etchmem behaves as before 0.6: it reads
+`ETCHMEM_EXT_DIR`, has no agents, and the admin key is the only key.
+
+### Kinds: facts, instructions, experience
+
+Every property has a kind, set in `ext/*.yaml`:
+
+```yaml
+properties:
+  - name: messaging_rule
+    kind: instruction          # what agents must do
+    description: A rule for how outreach messages are written.
+  - name: worked_pattern
+    kind: experience           # what worked or failed
+    auto_min_signals: 2        # used once two signals state it
+  - name: pricing_model        # kind: fact is the default
+```
+
+| Kind | Meaning | New values |
+|------|---------|------------|
+| `fact` | What is true about a subject. | Used at once. |
+| `instruction` | What agents must do. | Wait for a person's approval, unless a maintainer wrote them. |
+| `experience` | What worked or failed. | Used at once; raise the bar with `auto_min_sources` / `auto_min_signals`, or set `review: required`. |
+
+`instruction` and `experience` properties hold several values per subject,
+compare them by meaning and keep the full wording (`multi`, `match: meaning`,
+`detail`). `review: required | auto` overrides the default of any property;
+`stale_after_days` lists a belief in the inbox when nothing confirmed it for
+that long. Kinds add a dimension; the one shared memory stays.
+
+### Collections and agents
+
+A collection is a saved view: scopes (with `*`), kinds, properties, subject
+types. Nothing is copied; a belief is in every collection it matches. `all` is
+built in.
+
+```yaml
+# collections.yaml
+collections:
+  outreach-playbook: {scopes: [outreach], kinds: [instruction, experience]}
+  product-facts:     {scopes: [products], kinds: [fact]}
+```
+
+```yaml
+# agents.yaml
+agents:
+  ebdr:                              # special purpose
+    reads: [outreach-playbook, product-facts]
+    writes: {scope: outreach}
+  assistant:                         # general purpose
+    reads: [all]
+    writes: {scope: general}
+```
+
+**Keys are environment variables on etchmem, never in the configuration:**
+`ETCHMEM_AGENT__EBDR__KEY=...` (`python -m app.cli keygen ebdr` prints one). A
+call with that key:
+
+- reads only the agent's collections, on every route (`recall`, `know`,
+  `associate`, `etches`, `values`, `brief`). A subject with nothing visible
+  does not exist for it;
+- sees approved knowledge only, and of raw signals only its own;
+- writes only to its own scope under its own writer name, whatever it sends;
+- cannot run operations, review, train or erase (`403`).
+
+There are no users or groups in this edition: an agent is the unit of access.
+
+### Review: what is proposed, what is in force
+
+A value that needs approval is held as a **candidate**. Agents do not see it
+and the belief stays as it was. It shows up in the inbox (`GET /v1/inbox`, or
+the console) with who proposed it, the source text and what is in force now.
+
+- **Approve** puts it in force at once. **Reject** keeps it out, also when the
+  same thing is stated again in other words.
+- **Retire** takes a value that is in force out of force; its history stays.
+- A belief with no value left in force is `deprecated`: gone from every read,
+  kept for history.
+- Knowledge that was in force before a property started to require review
+  stays in force.
+- The inbox also lists beliefs the gate could not settle, values that
+  contradict each other, and beliefs not confirmed for too long.
+- `record` (passive capture) is weaker than `remember`: a fact supported only
+  by recorded signals waits until `ETCHMEM_RECORD_MIN_SIGNALS` of them state it.
+- `GET /v1/changes?since=...` lists what changed; `GET /v1/activity` who
+  trained, approved, rejected or retired what and which configuration loaded.
+
+### Training: a person writes it
+
+In the console (**Train**) or with `POST /v1/train`, a person writes an
+instruction for a subject. It is stored exactly as written, without a model,
+is in force at once, and carries the writer `maintainer:<name>`.
+
+```bash
+curl -X POST localhost:8000/v1/train -H "Authorization: Bearer $UI_TOKEN" \
+  -H 'content-type: application/json' -d '{
+    "scope": "outreach", "subject": "Cold outreach", "property": "messaging_rule",
+    "text": "Keep the first message under 60 words, with one question at the end."}'
+```
+
+`"mode": "text"` takes free text instead (notes, a guideline) and lets the
+pipeline file it. Instructions learned from experience and instructions from a
+maintainer end up in the same belief, each marked with its origin.
+
+### brief: the instructions an agent works from
+
+`GET /v1/brief` (MCP tool `brief`) returns **all** instructions the caller may
+use, grouped by subject, as structured items and as text ready for a prompt.
+It is exhaustive, not a search, so a rule cannot be missing because it ranked
+badly. `version` changes exactly when the content does: an agent can record
+which rules a run was based on.
+
+### Upgrading from 0.5
+
+- The database is migrated in place on start; existing beliefs stay in force.
+- `ETCHMEM_API_KEY` keeps working and is the admin key.
+- Without a configuration folder nothing changes in behaviour. To adopt it,
+  move your `ext/` into `config/ext/` and add `collections.yaml` and
+  `agents.yaml`.
+- **MCP has six tools now.** `etches`, `values`, `sleep`, `export`, `stats`,
+  `etch_history`, `dossier`, `signal` and `context` are REST-only.
+- The Beliefs Explorer moved from `/ui` to `/explorer`; `/ui` is the console.
+- `remember` with an admin key still needs `source` and `scope`; with an agent
+  key both are taken from the agent.
+
 ## Claim extensions (declarative domain vocabulary)
 
 Out of the box the extractor is open-vocabulary: it invents sensible
 snake_case properties as it goes. Extensions let you *steer* it with your
 domain's vocabulary — declaratively, without touching code or the DuckDB
-schema. Drop YAML files into `ext/` (override with `ETCHMEM_EXT_DIR`), one
-domain per file; `ext/sales.yaml` ships as an example:
+schema. Drop YAML files into the configuration folder's `ext/` (without a
+configuration folder: `ETCHMEM_EXT_DIR`), one domain per file; `ext/sales.yaml` ships as an example:
 
 ```yaml
 domain: sales
@@ -706,17 +865,28 @@ engines run the same SQL (`app/db.py` renders it per engine) and the same test
 suite. There is no automatic copy from DuckDB to Postgres: a new Postgres
 instance starts empty.
 
-## Access: API key
+## Access: keys
 
 ```bash
-ETCHMEM_API_KEY=etm_...            # comma-separate several keys to rotate
+ETCHMEM_API_KEY=etm_...            # admin; comma-separate several keys to rotate
+ETCHMEM_AGENT__EBDR__KEY=etch_...  # one per agent in agents.yaml
+ETCHMEM_UI_TOKEN__ANNA=etch_...    # one per person using the console
 ```
 
-With a key set, every REST and MCP call needs `Authorization: Bearer <key>` or
-`X-API-Key: <key>`; anything else gets `401`. `/health` stays open for probes,
-and the `/ui` page loads and asks for the key once per browser tab. Without a
-key etchmem is open — keep it on localhost, or behind a gateway that is the
-only thing allowed to reach it.
+Every REST and MCP call needs `Authorization: Bearer <key>` or
+`X-API-Key: <key>`; anything else gets `401`.
+
+| Key | Who | May |
+|-----|-----|-----|
+| admin | operations, integrations | everything |
+| UI token | a person | everything; what they do is recorded under their name |
+| agent key | one agent | read its collections, write to its scope |
+
+`GET /v1/whoami` tells a caller what its key is. An admin or a person may add
+`X-Etchmem-As-Agent: <name>` to a read to get exactly what that agent would
+get. `/health` stays open for probes. With no key of any kind set, etchmem is
+open: keep it on localhost, or behind a gateway that is the only thing allowed
+to reach it.
 
 ## Scopes: topics, not permissions
 
@@ -817,7 +987,7 @@ existing clients).
 
 | Endpoint | Purpose |
 |----------|---------|
-| `POST /remember` | Deposit a raw signal (`source`, `scope`, `extract_mode`, `occurred_at`, `context`, `context_parent`, `source_record_id`, `actor`). |
+| `POST /remember` | Deposit a raw signal (`source`, `scope`, `extract_mode`, `occurred_at`, `context`, `context_parent`, `source_record_id`, `actor`; `capture: record` for passive capture). |
 | `POST /recall` | Semantic recall over beliefs; `scope` takes a list; `as_of` for time-travel; `include_etches: false` for raw signals only. |
 | `POST /sleep` | Run one worker tick now (batch → extract → fold). |
 | `POST /export` | Dump all etches to JSON files. |
@@ -833,34 +1003,66 @@ existing clients).
 | `POST /forget` | Erase a subject, source records or signals; returns the erasure report. |
 | `GET /erasures` | Erasure tombstones: id, time, reason, counts. No personal data. |
 | `GET /stats` | Queue depths + counts (signals/claims/entities/etches/contested). |
-| `GET /health` | Liveness + active config (database engine, whether a key is required). Never needs a key. |
-| `GET /ui` | **Etchmem Beliefs Explorer** — built-in report UI. |
+| `GET /brief` | The complete instructions the caller may use, grouped by subject, versioned, also as prompt text. |
+| `GET /whoami` | What the calling key is: admin, person or agent, and what it reads and writes. |
+| `GET /catalogue` | How much is known per collection, scope, kind and property. |
+| `GET /changes?since=` | Belief changes after a point in time. |
+| `GET /inbox` | What waits for a person: proposed values, disputed beliefs, contradictions, stale beliefs. |
+| `POST /review/{claim_id}` | Approve or reject one proposed value. |
+| `POST /retire` | Take a value out of force. |
+| `POST /train` | Write knowledge as a maintainer (`direct` or `text`). |
+| `GET /activity` | Who trained, approved, rejected, retired; which configuration loaded. |
+| `GET /config`, `POST /config/reload` | The configuration in force (read-only); re-read it now. |
+| `GET /health` | Liveness + active config (database engine, configuration version, whether a key is required). Never needs a key. |
+| `GET /ui` | **Console** — knowledge, training, inbox, agents, configuration, activity. |
+| `GET /explorer` | **Beliefs Explorer** — report UI with time-travel. |
+
+`recall`, `etches`, `values`, `know`, `associate` and `brief` take `collection`
+(and where it applies `kind`) to narrow a read. Agent keys reach `remember`,
+`recall`, `associate`, `entity/.../etches`, `etches`, `values`, `brief`,
+`catalogue`, `changes` and `whoami`; everything else needs an admin key or a
+UI token.
 
 REST, any language, any agent framework. Interactive docs at
 `http://localhost:8000/docs`.
 
-## Beliefs Explorer (built-in UI)
+## Console (built-in UI)
 
-A single-page report interface at `http://localhost:8000/ui` — no build step,
-no extra service, served by the same process. Two report types:
+`http://localhost:8000/ui` — no build step, served by the same process. Sign
+in with the admin key or a UI token (`ETCHMEM_UI_TOKEN__<NAME>`); there are no
+accounts.
 
-- **Beliefs report** — search string + as-of date (calendar; default today).
-  Today shows the live view including fresh signals; a past date reconstructs
-  what the system believed then via time-travel recall.
-- **Belief dossier** — click any belief for its full history: version
-  timeline, underlying claims (corroboration, polarity, sources), and the raw
-  source signals. When claims anonymization is on, raw signals are withheld.
+- **Knowledge** — what is known, by collection, kind and scope. Click a belief
+  for its values, who stated them, the source texts and its history. *View as*
+  shows exactly what one agent can read.
+- **Train** — pick an agent, see everything it is told, and write, edit or
+  remove instructions. What you save is in force at once. Paste free text to
+  let etchmem file it. *Ask as* runs a recall as that agent.
+- **Inbox** — proposed values to approve or reject, disputed beliefs,
+  contradictions, beliefs not confirmed lately.
+- **Agents** — who reads and writes what, whether a key is set, how to connect.
+  Read-only: permissions are changed in the configuration.
+- **Configuration** — the version in force, where it comes from, why a change
+  was refused, the vocabulary. Read-only.
+- **Activity** — who did what.
 
-Export via the browser's *Print / Save as PDF* button (print stylesheet
-included). Disable the UI with `ETCHMEM_UI_ENABLED=false`.
+The **Beliefs Explorer** report page (search with an as-of date, belief
+dossier, print to PDF) is at `/explorer`. Disable both with
+`ETCHMEM_UI_ENABLED=false`.
 
 ## MCP interface
 
-The same operations are exposed as **MCP tools** — `remember`, `recall`,
-`know`, `etches`, `values`, `associate`, `sleep`, `export`, `stats`, `etch_history`, `dossier`, `signal`, `context` — over streamable HTTP at
-`http://localhost:8000/v1/mcp` (also `/mcp`; stateless, JSON responses). One
-process serves both protocols, so Claude Code / Claude Desktop / any MCP client
-can use etchmem as a memory backend directly:
+Six tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
+`/mcp`; stateless, JSON responses):
+
+| Tool | For |
+|------|-----|
+| `brief` | The complete instructions that apply to the agent. Load at task start. |
+| `recall` | Search knowledge by wording; `as_of` for time-travel. |
+| `know` | Every belief about one subject. |
+| `associate` | Beliefs for a phrase, their subjects, and what those connect to. |
+| `remember` | Deposit something worth keeping. |
+| `record` | Deposit what happened (passive capture), for later consolidation. |
 
 ```json
 {
@@ -868,13 +1070,15 @@ can use etchmem as a memory backend directly:
     "etchmem": {
       "type": "http",
       "url": "http://localhost:8000/v1/mcp",
-      "headers": { "Authorization": "Bearer etm_..." }
+      "headers": { "Authorization": "Bearer <the agent's key>" }
     }
   }
 }
 ```
 
-Drop `headers` when no `ETCHMEM_API_KEY` is set. There is no `forget` tool.
+What the tools return is decided by the key: the agent's collections, approved
+knowledge only; its deposits go to its own scope. Operations, review, training
+and erasure are REST-only on purpose.
 
 ## Export: your knowledge as training data
 
@@ -933,8 +1137,12 @@ curl -X POST localhost:8000/recall -H 'content-type: application/json' \
 
 ```bash
 cp .env.example .env          # add your OPENAI_API_KEY (and an ETCHMEM_API_KEY)
+cp -r config.example config   # your vocabulary, collections and agents
 docker compose up --build
 ```
+
+The `config` folder is mounted read-only at `/config`; edit it and etchmem
+picks the change up. Open `http://localhost:8000/ui` for the console.
 
 The compose file runs PostgreSQL with pgvector next to etchmem; its data
 persists in the `etchmem-postgres` volume, exports in `etchmem-data`. To run
@@ -956,8 +1164,14 @@ Via environment / `.env` (see `.env.example`). Highlights:
 
 - `ETCHMEM_DATABASE_URL` — PostgreSQL + pgvector; empty = DuckDB files in
   `ETCHMEM_DATA_DIR`. `ETCHMEM_DATABASE_SCHEMA` — this instance's schema.
-- `ETCHMEM_API_KEY` — require a key on every REST and MCP call (comma-separated
-  for rotation). Empty = open.
+- `ETCHMEM_API_KEY` — the admin key (comma-separated for rotation).
+  `ETCHMEM_AGENT__<NAME>__KEY` — one per agent. `ETCHMEM_UI_TOKEN__<NAME>` —
+  one per person using the console. None set = open.
+- `ETCHMEM_CONFIG_DIR` — configuration folder (default `./config`).
+  `ETCHMEM_CONFIG_REPO`, `_REF`, `_REPO_PATH`, `_TOKEN`, `_SYNC_SECONDS` — take
+  it from a Git repository instead.
+- `ETCHMEM_RECORD_MIN_SIGNALS` — signals needed before a fact that was only
+  recorded is used (default 2).
 
 - `ETCHMEM_CLAIM_MODEL` / `ETCHMEM_ETCH_MODEL` — cascade model strings.
 - `ETCHMEM_RELAX_CHAT_METADATA` (false) — for an OpenAI-compatible gateway whose
