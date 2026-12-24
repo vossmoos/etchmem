@@ -450,6 +450,35 @@ def train(req: TrainRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(e))
 
 
+@router.post("/confirm")
+def confirm(req: RetireRequest) -> dict:
+    """Say that a belief still holds (an inbox item of type `stale`). It counts
+    as fresh again and the confirmation stays in its history."""
+    p = _admin()
+    out = get_service().confirm(req.etch_id, by=p.actor, note=req.note)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"Unknown etch: {req.etch_id}")
+    return out
+
+
+@router.get("/search")
+def search(q: str = "", collection: list[str] | None = Query(default=None),
+           kind: list[str] | None = Query(default=None),
+           scope: list[str] | None = Query(default=None),
+           property: list[str] | None = Query(default=None),
+           entity_type: list[str] | None = Query(default=None),
+           status: str | None = None, origin: str | None = None,
+           limit: int = 20, offset: int = 0) -> dict:
+    """What is known about a topic, grouped by subject: found by words and by
+    meaning, narrowed by collection, kind, scope, property, subject type,
+    status (`contested`) and origin (`maintainer` | `learned`). Without `q` it
+    lists everything the filters allow. `facets` count the whole match."""
+    return get_service().search(
+        q, access=_reader(collection), scope=scope, kinds=access._names(kind),
+        properties=access._names(property), entity_types=access._names(entity_type),
+        status=status, origin=origin, limit=limit, offset=offset)
+
+
 @router.get("/activity")
 def activity(limit: int = 200, offset: int = 0) -> dict:
     """Who trained, approved, rejected or retired what, and which configuration
@@ -550,6 +579,43 @@ def dossier(etch_id: str, writers: list[str] | None = Query(default=None)) -> Do
     if d is None:
         raise HTTPException(status_code=404, detail=f"Unknown etch: {etch_id}")
     return d
+
+
+@router.get("/etch/{etch_id:path}/trace")
+def trace(etch_id: str) -> dict:
+    """The whole story of one belief as one record: what is in force, every
+    statement about it (also held and rejected ones), the signals behind them,
+    every decision and every version, with a SHA-256 digest of the content."""
+    p = _admin()
+    out = get_service().trace(etch_id, by=p.actor)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"Unknown etch: {etch_id}")
+    return out
+
+
+@router.get("/etch/{etch_id:path}/report")
+def report(etch_id: str, format: Literal["html", "json", "prov"] = "html"):
+    """The trace of one belief as a file: `html` (a printable provenance
+    record; print it to PDF), `json` (the same record, machine-readable) or
+    `prov` (W3C PROV-JSON, for tools that read provenance)."""
+    from fastapi.responses import Response
+
+    from app import report as reports
+    p = _admin()
+    record = get_service().trace(etch_id, by=p.actor)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Unknown etch: {etch_id}")
+    get_service()._log(p.actor, "report", etch_id, format=format)
+    name = reports.filename(record)
+    if format == "html":
+        body, media, ext = reports.render_html(record), "text/html; charset=utf-8", "html"
+    else:
+        import json
+        data = record if format == "json" else reports.to_prov(record)
+        body, media = json.dumps(data, indent=2, default=str), "application/json"
+        ext = "json" if format == "json" else "prov.json"
+    return Response(body, media_type=media, headers={
+        "Content-Disposition": f'attachment; filename="{name}.{ext}"'})
 
 
 @router.get("/signal/{signal_id}", response_model=SignalRecordResponse)

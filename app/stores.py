@@ -1259,6 +1259,11 @@ class RightStore:
                     ORDER BY updated_at LIMIT ?""", [*params, before, limit]).fetchall()
         return [self._row_to_etch(r) for r in rows]
 
+    def touch_etch(self, etch_id: str, at: float) -> None:
+        """A person confirmed this belief still holds: it counts as fresh again."""
+        with self._lock:
+            self._x("UPDATE etches SET updated_at = ? WHERE id = ?", [at, etch_id])
+
     def versions_since(self, since: float, limit: int = 500) -> list[dict[str, Any]]:
         """Every belief change recorded after `since`, newest first."""
         with self._lock:
@@ -1350,12 +1355,16 @@ class RightStore:
         with self._lock:
             self._x("DELETE FROM activity WHERE starts_with(target, ?)", [target_prefix])
 
-    def list_activity(self, limit: int = 200, offset: int = 0) -> tuple[list[dict], int]:
+    def list_activity(self, limit: int = 200, offset: int = 0,
+                      target: str | None = None) -> tuple[list[dict], int]:
+        """Newest first. With `target`, only the entries about that one thing."""
+        where, params = ("WHERE target = ?", [target]) if target else ("", [])
         with self._lock:
-            total = int(self._x("SELECT count(*) FROM activity").fetchone()[0])
+            total = int(self._x(f"SELECT count(*) FROM activity {where}", params).fetchone()[0])
             rows = self._x(
-                """SELECT id, happened_at, actor, action, target, detail FROM activity
-                   ORDER BY happened_at DESC, id LIMIT ? OFFSET ?""", [limit, offset]).fetchall()
+                f"""SELECT id, happened_at, actor, action, target, detail FROM activity {where}
+                   ORDER BY happened_at DESC, id LIMIT ? OFFSET ?""",
+                [*params, limit, offset]).fetchall()
         return [{"id": r[0], "at": r[1], "actor": r[2], "action": r[3], "target": r[4],
                  "detail": _u(r[5], {})} for r in rows], total
 

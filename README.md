@@ -240,7 +240,7 @@ the console) with who proposed it, the source text and what is in force now.
 
 ### Training: a person writes it
 
-In the console (**Train**) or with `POST /v1/train`, a person writes an
+In the console (**Add knowledge**) or with `POST /v1/train`, a person writes an
 instruction for a subject. It is stored exactly as written, without a model,
 is in force at once, and carries the writer `maintainer:<name>`.
 
@@ -1011,10 +1011,14 @@ existing clients).
 | `POST /review/{claim_id}` | Approve or reject one proposed value. |
 | `POST /retire` | Take a value out of force. |
 | `POST /train` | Write knowledge as a maintainer (`direct` or `text`). |
-| `GET /activity` | Who trained, approved, rejected, retired; which configuration loaded. |
+| `POST /confirm` | Say a belief still holds; it leaves the "not confirmed lately" queue. |
+| `GET /search?q=` | What is known about a topic, grouped by subject: by words and by meaning, with filters (`collection`, `kind`, `scope`, `property`, `entity_type`, `status`, `origin`) and facet counts. |
+| `GET /etch/{id}/trace` | The whole story of one belief as one record: statements (also held and rejected), signals, decisions, versions, a SHA-256 digest. |
+| `GET /etch/{id}/report?format=` | That record as a file: `html` (printable provenance record), `json`, `prov` (W3C PROV-JSON). |
+| `GET /activity` | Who trained, approved, rejected, retired or downloaded a report; which configuration loaded. |
 | `GET /config`, `POST /config/reload` | The configuration in force (read-only); re-read it now. |
 | `GET /health` | Liveness + active config (database engine, configuration version, whether a key is required). Never needs a key. |
-| `GET /ui` | **Console** — knowledge, training, inbox, agents, configuration, activity. |
+| `GET /ui` | **Console** — search, review, agents, configuration, activity. |
 | `GET /explorer` | **Beliefs Explorer** — report UI with time-travel. |
 
 `recall`, `etches`, `values`, `know`, `associate` and `brief` take `collection`
@@ -1032,19 +1036,46 @@ REST, any language, any agent framework. Interactive docs at
 in with the admin key or a UI token (`ETCHMEM_UI_TOKEN__<NAME>`); there are no
 accounts.
 
-- **Knowledge** — what is known, by collection, kind and scope. Click a belief
-  for its values, who stated them, the source texts and its history. *View as*
-  shows exactly what one agent can read.
-- **Train** — pick an agent, see everything it is told, and write, edit or
-  remove instructions. What you save is in force at once. Paste free text to
-  let etchmem file it. *Ask as* runs a recall as that agent.
-- **Inbox** — proposed values to approve or reject, disputed beliefs,
-  contradictions, beliefs not confirmed lately.
-- **Agents** — who reads and writes what, whether a key is set, how to connect.
+- **Search** — what is known about a topic. One search box (words and
+  meaning) and a kind switch; results as one card per subject. A typed word
+  that names a scope, collection, subject type, property or agent is offered
+  as a filter (`Tab` takes it), set filters show as removable chips, and
+  *Filter* lists them all, including *see what one agent sees*. Click a belief
+  to open its panel. `/` focuses the search from
+  anywhere.
+- **Review** — what agents brought in and a person must decide: proposed values (approve,
+  reject with a reason, or edit and approve), disputed beliefs and
+  contradictions (keep one), beliefs not confirmed lately (still valid, or
+  retire). Proposed and in-force values side by side, with the source text.
+  `J`/`K` move, `A` approves, `R` rejects, `E` edits. The queue is grouped by
+  subject and filters by type, proposing source and text; a whole subject, or
+  everything the filters show, is approved or rejected in one action.
+- **Add knowledge** (on Search) — a person writes any property of any subject
+  in any scope: one item as written, or free text for etchmem to file. *Edit*
+  on a belief replaces one value. In force at once, under the writer's name.
+- **The belief panel** — opened from Search, Review or Activity; one place for
+  a belief's whole story: overview (values with *Edit* and *Retire*, evidence,
+  the record's digest), timeline, every statement (also held and rejected
+  ones), versions and source texts. *Download report* gives a printable
+  provenance record (save it as PDF), the same record as JSON, or W3C
+  PROV-JSON.
+- The navigation lists collections of the configuration as shortcuts (the
+  six used most recently or largest; *All collections* is a searchable list), and
+  the kind switch shows only the kinds the memory holds: no section of the
+  console is tied to one kind of knowledge.
+- **Agents** — who reads and writes what, whether a key is set, how to connect,
+  and each agent's brief as text.
   Read-only: permissions are changed in the configuration.
 - **Configuration** — the version in force, where it comes from, why a change
   was refused, the vocabulary. Read-only.
 - **Activity** — who did what.
+
+The provenance record has fixed sections (subject, what is in force, the rule
+it was accepted under, sources, statements, decisions and human oversight,
+versions, source texts, chronology, integrity). No law prescribes one form for
+this; the record is laid out to support record-keeping and traceability duties
+such as EU AI Act Art. 12 and GDPR Art. 5(2) and the documentation practices of
+the NIST AI RMF. It is a technical record, not a certificate of compliance.
 
 The **Beliefs Explorer** report page (search with an as-of date, belief
 dossier, print to PDF) is at `/explorer`. Disable both with

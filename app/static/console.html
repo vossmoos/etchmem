@@ -6,165 +6,266 @@
 <title>etchmem console</title>
 <style>
   :root {
-    --ink: #10203a; --body: #2c3e50; --muted: #6b7a90; --faint: #9aa7b8;
-    --line: #dde4ec; --line-soft: #edf1f6; --accent: #1c3d6e; --accent-soft: #eef3fa;
-    --ok: #1d6f42; --ok-bg: #e9f5ee; --warn: #9a5b00; --warn-bg: #fdf3e3;
-    --bad: #a12a2a; --bad-bg: #fbecec; --grey-bg: #eff2f6; --paper: #fff; --page: #f4f6f9;
-    --instruction: #5b3b8c; --instruction-bg: #f1ecf9;
-    --experience: #0f6a73; --experience-bg: #e6f4f5;
+    --bg: #f5f6f8; --surface: #fff; --sunken: #f9fafb; --line: #e4e7ec; --line-2: #d0d5dd;
+    --ink: #101828; --ink-2: #475467; --ink-3: #8a94a6;
+    --accent: #3538cd; --accent-ink: #fff; --accent-bg: #eef0ff; --accent-line: #c7cbff;
+    --ok: #067647; --ok-bg: #ecfdf3; --warn: #b54708; --warn-bg: #fffaeb;
+    --bad: #b42318; --bad-bg: #fef3f2;
+    --fact: #475467; --fact-bg: #f2f4f7; --instruction: #3538cd; --instruction-bg: #eef0ff;
+    --experience: #0e7090; --experience-bg: #ecfdff;
+    --mark: #fef0c7; --shadow: 0 1px 2px rgba(16,24,40,.05); --pop: 0 12px 32px rgba(16,24,40,.16);
+    --r: 10px; --side: 232px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0c111d; --surface: #161b26; --sunken: #111622; --line: #262d3b; --line-2: #37405099;
+      --ink: #f0f2f5; --ink-2: #a9b1be; --ink-3: #6f7889;
+      --accent: #8b9cff; --accent-ink: #0c111d; --accent-bg: #1c2150; --accent-line: #343b8a;
+      --ok: #47cd89; --ok-bg: #0b2b1c; --warn: #fdb022; --warn-bg: #33230a;
+      --bad: #f97066; --bad-bg: #3a1512;
+      --fact: #a9b1be; --fact-bg: #222938; --instruction: #a4b0ff; --instruction-bg: #1c2150;
+      --experience: #67e3f9; --experience-bg: #0b2c36;
+      --mark: #5c4a12; --shadow: none; --pop: 0 12px 32px rgba(0,0,0,.5);
+    }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html { background: var(--page); }
-  body { font-family: "Helvetica Neue", Helvetica, Arial, "Segoe UI", sans-serif;
-         color: var(--body); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  html, body { height: 100%; }
+  body { background: var(--bg); color: var(--ink); font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         -webkit-font-smoothing: antialiased; }
   button, input, select, textarea { font: inherit; color: inherit; }
-  a { color: var(--accent); }
+  button { cursor: pointer; background: none; border: 0; }
+  a { color: var(--accent); text-decoration: none; cursor: pointer; }
+  a:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
   [hidden] { display: none !important; }
+  mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 1px; }
+  kbd { font: 11px/1 ui-monospace, Menlo, Consolas, monospace; border: 1px solid var(--line-2); border-bottom-width: 2px;
+        border-radius: 5px; padding: 2px 5px; color: var(--ink-2); background: var(--surface); }
 
-  header { background: var(--paper); border-bottom: 1px solid var(--line);
-           position: sticky; top: 0; z-index: 5; }
-  .bar { max-width: 1240px; margin: 0 auto; padding: 0 24px; display: flex; align-items: center;
-         gap: 24px; min-height: 54px; flex-wrap: wrap; }
-  .wordmark { font-size: 17px; font-weight: 700; letter-spacing: .12em; color: var(--ink);
-              text-transform: uppercase; }
-  .wordmark small { font-weight: 400; letter-spacing: .14em; font-size: 10px; color: var(--muted);
-                    margin-left: 8px; }
-  nav { display: flex; gap: 2px; flex: 1; flex-wrap: wrap; }
-  nav button { background: none; border: 0; padding: 17px 12px 14px; cursor: pointer;
-               color: var(--muted); border-bottom: 3px solid transparent; }
-  nav button:hover { color: var(--ink); }
-  nav button.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
-  .count { display: inline-block; min-width: 18px; padding: 0 6px; margin-left: 5px;
-           border-radius: 9px; background: var(--warn-bg); color: var(--warn);
-           font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
-  .who { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; }
-  .who b { color: var(--ink); }
-  .who a { cursor: pointer; margin-left: 10px; }
+  /* shell */
+  #app { display: grid; grid-template-columns: var(--side) minmax(0, 1fr); min-height: 100%; }
+  #side { background: var(--surface); border-right: 1px solid var(--line); padding: 16px 12px; display: flex; flex-direction: column;
+          gap: 4px; position: sticky; top: 0; height: 100vh; }
+  .brand { display: flex; align-items: center; gap: 9px; padding: 4px 8px 16px; font-weight: 650; font-size: 15px; letter-spacing: -.01em; }
+  .brand i { width: 24px; height: 24px; border-radius: 7px; background: var(--accent); display: grid; place-items: center; }
+  .brand i::after { content: ""; width: 10px; height: 10px; border: 2px solid var(--accent-ink); border-radius: 50%; border-right-color: transparent; transform: rotate(-45deg); }
+  .nav-h { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); padding: 14px 10px 4px; }
+  .nav { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 10px; border-radius: 8px; color: var(--ink-2); font-weight: 500; text-align: left; }
+  .nav:hover { background: var(--sunken); color: var(--ink); }
+  .nav.on { background: var(--accent-bg); color: var(--accent); }
+  .nav svg { width: 17px; height: 17px; flex: none; }
+  .nav .n { margin-left: auto; font-size: 12px; font-weight: 600; background: var(--accent); color: var(--accent-ink); border-radius: 99px; padding: 0 7px; min-width: 20px; text-align: center; }
+  .nav .n.bad { background: var(--bad); color: #fff; }
+  .nav .n.quiet { background: none; color: var(--ink-3); font-weight: 500; padding: 0; }
+  .d-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .side-foot { margin-top: auto; padding: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+  .side-foot b { color: var(--ink); display: block; font-size: 13px; }
+  #main { min-width: 0; }
+  #view { max-width: 1240px; margin: 0 auto; padding: 28px 32px 80px; }
+  @media (max-width: 860px) {
+    #app { grid-template-columns: 1fr; }
+    #side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line); }
+    .brand { padding: 4px 8px; } .nav { width: auto; } .nav-h, .side-foot { display: none; }
+    #view { padding: 18px 14px 60px; }
+  }
 
-  main { max-width: 1240px; margin: 0 auto; padding: 24px 24px 72px; }
-  h1 { font-size: 20px; color: var(--ink); margin-bottom: 4px; }
-  h2 { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted);
-       margin: 0 0 10px; font-weight: 700; }
-  h3 { font-size: 15px; color: var(--ink); }
-  .lede { color: var(--muted); margin-bottom: 20px; max-width: 760px; }
-  .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
-          padding: 16px 18px; margin-bottom: 14px; }
-  .cols { display: grid; grid-template-columns: 250px 1fr; gap: 20px; align-items: start; }
-  .two { display: grid; grid-template-columns: 1fr 400px; gap: 20px; align-items: start; }
-  @media (max-width: 900px) { .cols, .two { grid-template-columns: 1fr; } }
+  /* type */
+  h1 { font-size: 22px; font-weight: 650; letter-spacing: -.02em; line-height: 1.25; }
+  h2 { font-size: 15px; font-weight: 600; }
+  h3 { font-size: 12px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
+  .lede { color: var(--ink-2); margin-top: 4px; max-width: 74ch; }
+  .muted { color: var(--ink-2); } .faint { color: var(--ink-3); } .small { font-size: 12.5px; }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .wrap { overflow-wrap: anywhere; } .pre { white-space: pre-wrap; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 
-  .btn { border: 1px solid var(--line); background: var(--paper); border-radius: 6px;
-         padding: 6px 12px; cursor: pointer; white-space: nowrap; }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { background: var(--ink); color: #fff; }
-  .btn.danger:hover { border-color: var(--bad); color: var(--bad); }
-  .btn.small { padding: 2px 8px; font-size: 12px; }
+  /* pieces */
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+  .pad { padding: 16px 18px; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .grow { flex: 1 1 0; min-width: 0; } .right { margin-left: auto; }
+  .stack > * + * { margin-top: 14px; }
+  .btn { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 13px; border-radius: 8px; border: 1px solid var(--line-2);
+         background: var(--surface); font-weight: 550; white-space: nowrap; box-shadow: var(--shadow); }
+  .btn:hover { background: var(--sunken); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.ok { color: var(--ok); } .btn.danger { color: var(--bad); }
+  .btn.sm { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 7px; }
+  .btn.ghost { border-color: transparent; box-shadow: none; background: none; color: var(--ink-2); }
+  .btn.ghost:hover { background: var(--sunken); color: var(--ink); }
   .btn:disabled { opacity: .5; cursor: default; }
-  input[type=text], input[type=password], input[type=search], select, textarea {
-    width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
-    background: var(--paper); }
-  input:focus, select:focus, textarea:focus, .btn:focus-visible, nav button:focus-visible {
-    outline: 2px solid var(--accent); outline-offset: 1px; }
-  textarea { min-height: 96px; resize: vertical; }
-  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
-  label small { font-weight: 400; }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .grow { flex: 1; min-width: 140px; }
-  .right { margin-left: auto; }
-
-  .tag { display: inline-block; border-radius: 4px; padding: 1px 7px; font-size: 11px;
-         font-weight: 600; background: var(--grey-bg); color: var(--muted); white-space: nowrap; }
+  .btn svg { width: 15px; height: 15px; }
+  input[type=text], input[type=search], input[type=password], select, textarea {
+    width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); }
+  textarea { height: auto; min-height: 120px; padding: 9px 10px; line-height: 1.5; resize: vertical; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+  select.pill { width: auto; height: 30px; border-radius: 99px; padding: 0 10px; font-size: 13px; color: var(--ink-2); max-width: 220px; }
+  select.pill.set { border-color: var(--accent-line); background: var(--accent-bg); color: var(--accent); font-weight: 550; }
+  label { display: block; font-size: 12.5px; font-weight: 550; color: var(--ink-2); margin: 12px 0 5px; }
+  label small { font-weight: 400; color: var(--ink-3); }
+  .tag { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 99px; font-size: 11.5px; font-weight: 550;
+         background: var(--fact-bg); color: var(--fact); white-space: nowrap; }
   .tag.instruction { background: var(--instruction-bg); color: var(--instruction); }
   .tag.experience { background: var(--experience-bg); color: var(--experience); }
-  .tag.ok { background: var(--ok-bg); color: var(--ok); }
-  .tag.warn { background: var(--warn-bg); color: var(--warn); }
-  .tag.bad { background: var(--bad-bg); color: var(--bad); }
-  .muted { color: var(--muted); } .faint { color: var(--faint); } .small { font-size: 12px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-  .wrap { overflow-wrap: anywhere; }
-  .note { border-radius: 6px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px; }
-  .note.bad { background: var(--bad-bg); color: var(--bad); }
-  .note.warn { background: var(--warn-bg); color: var(--warn); }
-  .note.ok { background: var(--ok-bg); color: var(--ok); }
-  .note.info { background: var(--accent-soft); color: var(--accent); }
-  .empty { color: var(--faint); text-align: center; padding: 36px 12px; }
-
-  .side button { display: flex; width: 100%; justify-content: space-between; gap: 8px;
-                 background: none; border: 0; border-radius: 6px; padding: 7px 10px;
-                 cursor: pointer; text-align: left; }
-  .side button:hover { background: var(--line-soft); }
-  .side button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .side .n { color: var(--faint); font-variant-numeric: tabular-nums; }
-  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
-  .chip { border: 1px solid var(--line); background: var(--paper); border-radius: 14px;
-          padding: 3px 12px; cursor: pointer; font-size: 13px; }
-  .chip.on { background: var(--ink); border-color: var(--ink); color: #fff; }
-
-  .subject { border-top: 1px solid var(--line-soft); padding: 12px 0 4px; }
-  .subject:first-child { border-top: 0; padding-top: 0; }
-  .subject > .name { font-weight: 700; color: var(--ink); }
-  .belief { display: grid; grid-template-columns: 190px 1fr auto; gap: 12px; padding: 7px 8px;
-          border-radius: 6px; cursor: pointer; align-items: start; }
-  .belief:hover { background: var(--line-soft); }
-  .belief .p { color: var(--muted); }
-  .belief .v b { color: var(--ink); font-weight: 600; }
-  .belief .d { color: var(--body); display: block; }
-  @media (max-width: 700px) { .belief { grid-template-columns: 1fr; gap: 2px; } }
-
+  .tag.ok { background: var(--ok-bg); color: var(--ok); } .tag.warn { background: var(--warn-bg); color: var(--warn); }
+  .tag.bad { background: var(--bad-bg); color: var(--bad); } .tag.line { background: none; border: 1px solid var(--line-2); color: var(--ink-2); }
+  .seg { display: inline-flex; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; padding: 2px; gap: 2px; flex-wrap: wrap; }
+  .seg button { height: 28px; padding: 0 11px; border-radius: 7px; color: var(--ink-2); font-weight: 550; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+  .seg button:hover { color: var(--ink); }
+  .seg button.on { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(16,24,40,.12); }
+  .seg .c { font-size: 11.5px; color: var(--ink-3); font-weight: 500; }
+  .note { border-radius: 9px; padding: 10px 14px; background: var(--accent-bg); color: var(--ink); border: 1px solid var(--accent-line); }
+  .note.warn { background: var(--warn-bg); border-color: transparent; } .note.bad { background: var(--bad-bg); border-color: transparent; }
+  .empty { text-align: center; color: var(--ink-3); padding: 48px 16px; }
+  .empty b { display: block; color: var(--ink-2); font-size: 15px; margin-bottom: 4px; }
   table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
-       color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--line); }
-  td { padding: 8px 10px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  th { text-align: left; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--ink-3); padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--sunken); }
+  td { padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
   .scroll { overflow-x: auto; }
+  blockquote { border-left: 3px solid var(--line-2); padding: 2px 0 2px 12px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre.box { background: var(--sunken); border: 1px solid var(--line); border-radius: 8px; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; max-height: 420px; overflow: auto; }
+  details.menu { position: relative; }
+  details.menu summary { list-style: none; } details.menu summary::-webkit-details-marker { display: none; }
+  details.menu .pop { position: absolute; right: 0; top: 40px; z-index: 30; min-width: 250px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--pop); padding: 6px; }
+  .pop button { display: block; width: 100%; text-align: left; padding: 8px 10px; border-radius: 7px; }
+  .pop button:hover { background: var(--sunken); } .pop small { display: block; color: var(--ink-3); font-size: 12px; }
 
-  .item { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin: 10px 0; }
-  .item .text { color: var(--ink); }
-  .item .meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  .item .acts { margin-top: 6px; display: flex; gap: 6px; }
-  blockquote { border-left: 3px solid var(--line); padding: 4px 12px; color: var(--body);
-               background: var(--line-soft); border-radius: 0 6px 6px 0; margin: 8px 0;
-               white-space: pre-wrap; overflow-wrap: anywhere; }
-  pre { background: var(--ink); color: #e8eef7; border-radius: 6px; padding: 12px 14px;
-        font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px;
-        overflow: auto; }
+  /* gate */
+  #gate { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  #gate .card { width: 380px; max-width: 100%; padding: 28px; }
 
-  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100%);
-            background: var(--paper); border-left: 1px solid var(--line); z-index: 20;
-            box-shadow: -12px 0 32px rgba(16,32,58,.12); padding: 20px 24px; overflow-y: auto; }
-  #drawer .close { float: right; }
-  #gate { max-width: 400px; margin: 12vh auto 0; }
-  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
-           background: var(--ink); color: #fff; padding: 9px 16px; border-radius: 6px;
-           z-index: 30; max-width: 90vw; }
+  /* search */
+  .hero { position: relative; }
+  .hero input { height: 50px; font-size: 16px; padding: 0 92px 0 46px; border-radius: 12px; box-shadow: var(--shadow); }
+  .hero svg { position: absolute; left: 15px; top: 15px; width: 20px; height: 20px; color: var(--ink-3); }
+  .hero .hint { position: absolute; right: 14px; top: 15px; color: var(--ink-3); font-size: 12px; }
+  .filters { margin-top: 12px; }
+  .sug { margin-top: 10px; gap: 6px; } .sug:empty { display: none; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 99px; font-size: 13px;
+          background: var(--accent-bg); color: var(--accent); border: 1px solid var(--accent-line); }
+  .chip b { font-weight: 600; } .chip span { font-size: 15px; line-height: 1; opacity: .7; }
+  .chip:hover span { opacity: 1; }
+  .chip.add { background: var(--surface); color: var(--ink-2); border: 1px dashed var(--line-2); height: 28px; }
+  .chip.add:hover { border-style: solid; border-color: var(--accent); color: var(--accent); }
+  .pop.left { left: 0; right: auto; }
+  details.menu .pop.up { top: auto; bottom: 42px; left: 0; right: auto; }
+  #drawer .tabs { padding: 0 14px; overflow-x: auto; white-space: nowrap; flex: none; } .pop.form { padding: 4px 14px 14px; width: 280px; }
+  .sum { color: var(--ink-2); font-size: 13px; margin: 18px 2px 10px; }
+  .subj { margin-bottom: 12px; overflow: hidden; }
+  .subj-h { display: flex; align-items: center; gap: 10px; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .subj-h .av { width: 28px; height: 28px; border-radius: 8px; background: var(--accent-bg); color: var(--accent); display: grid; place-items: center; font-weight: 650; font-size: 13px; flex: none; }
+  .subj-h b { font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+  .b { display: grid; grid-template-columns: 170px minmax(0, 1fr) auto; gap: 16px; padding: 12px 18px; border-bottom: 1px solid var(--line); cursor: pointer; align-items: start; }
+  .b:last-child { border-bottom: 0; }
+  .b:hover, .b:focus-visible { background: var(--sunken); }
+  .b-p { color: var(--ink-2); font-size: 13px; padding-top: 1px; text-transform: capitalize; }
+  .val + .val { margin-top: 8px; }
+  .val-l { font-weight: 600; }
+  .val-d { color: var(--ink-2); margin-top: 1px; }
+  .b-m { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+  .b-m .row { gap: 5px; flex-wrap: nowrap; }
+  @media (max-width: 720px) { .b { grid-template-columns: 1fr; gap: 6px; } .b-m { align-items: flex-start; flex-direction: row; flex-wrap: wrap; } }
+
+  /* drawer */
+  #scrim { position: fixed; inset: 0; background: rgba(16,24,40,.28); z-index: 40; }
+  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(680px, 100vw); background: var(--surface); border-left: 1px solid var(--line);
+            box-shadow: var(--pop); z-index: 41; display: flex; flex-direction: column; }
+  .d-head { padding: 18px 22px 14px; border-bottom: 1px solid var(--line); }
+  .d-body { padding: 18px 22px; overflow: auto; flex: 1; }
+  .d-foot { padding: 12px 22px; border-top: 1px solid var(--line); display: flex; gap: 8px; background: var(--sunken); }
+  .inforce { border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; padding: 10px 14px; }
+  .inforce + .inforce { margin-top: 8px; }
+  .inforce .acts { margin-top: 8px; display: flex; gap: 6px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .stat { background: var(--sunken); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 17px; font-weight: 650; } .stat span { font-size: 11.5px; color: var(--ink-3); }
+
+  /* trace */
+  .tl { position: relative; padding-left: 26px; }
+  .tl::before { content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 2px; background: var(--line); }
+  .ev { position: relative; padding: 0 0 18px; }
+  .ev::before { content: ""; position: absolute; left: -24px; top: 4px; width: 12px; height: 12px; border-radius: 50%; background: var(--surface); border: 2.5px solid var(--ink-3); }
+  .ev.signal::before { border-color: var(--experience); } .ev.claim::before { border-color: var(--ink-3); }
+  .ev.version::before { border-color: var(--accent); background: var(--accent); }
+  .ev.decision.ok::before, .ev.action::before { border-color: var(--ok); background: var(--ok); }
+  .ev.decision.bad::before { border-color: var(--bad); background: var(--bad); }
+  .ev-t { font-size: 12px; color: var(--ink-3); }
+  .ev-h { font-weight: 600; }
+  .ev-x { color: var(--ink-2); margin-top: 2px; overflow-wrap: anywhere; }
+  .cols { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 18px; align-items: start; }
+  @media (max-width: 1040px) { .cols { grid-template-columns: 1fr; } }
+  dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 7px 14px; font-size: 13px; }
+  dl.kv dt { color: var(--ink-3); } dl.kv dd { text-align: right; overflow-wrap: anywhere; }
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); padding: 0 12px; }
+  .tabs button { padding: 11px 12px; font-weight: 550; color: var(--ink-2); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tabs button.on { color: var(--accent); border-color: var(--accent); }
+
+  /* review */
+  .rv { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 1040px) { .rv { grid-template-columns: 1fr; } }
+  .q { max-height: calc(100vh - 230px); overflow: auto; }
+  .qi { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); cursor: pointer; border-left: 3px solid transparent; }
+  .qi:last-child { border-bottom: 0; }
+  .qg { display: flex; align-items: center; gap: 10px; padding: 8px 14px 8px 17px; background: var(--sunken); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 1; }
+  .qg b { font-weight: 600; }
+  .qi:hover { background: var(--sunken); }
+  .qi.on { background: var(--accent-bg); border-left-color: var(--accent); }
+  .qi-h { display: flex; gap: 8px; align-items: baseline; }
+  .qi-h b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qi-h span { margin-left: auto; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+  .qi-v { color: var(--ink-2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ink-3); flex: none; }
+  .dot.candidate { background: var(--accent); } .dot.contested, .dot.conflict { background: var(--warn); } .dot.stale { background: var(--ink-3); }
+  .vs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 720px) { .vs { grid-template-columns: 1fr; } }
+  .side-card { border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; background: var(--sunken); }
+  .side-card.new { background: var(--surface); border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-bg); }
+  .side-card h3 { margin-bottom: 6px; }
+  .actbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 14px 18px; border-top: 1px solid var(--line); background: var(--sunken); border-radius: 0 0 var(--r) var(--r); }
+  .bulk { position: sticky; bottom: 16px; margin-top: 12px; background: var(--ink); color: var(--surface); border-radius: 10px; padding: 10px 14px; display: flex; gap: 10px; align-items: center; box-shadow: var(--pop); }
+  .bulk .btn { background: transparent; color: inherit; border-color: color-mix(in srgb, var(--surface) 40%, transparent); box-shadow: none; }
+
+  /* teach */
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 16px; align-items: start; }
+  @media (max-width: 1040px) { .two { grid-template-columns: 1fr; } }
+  .sticky { position: sticky; top: 16px; }
+  .item { padding: 12px 18px; border-bottom: 1px solid var(--line); }
+  .item:last-child { border-bottom: 0; }
+  .item .acts { display: flex; gap: 6px; margin-top: 8px; opacity: 0; transition: opacity .12s; }
+  .item:hover .acts, .item:focus-within .acts { opacity: 1; }
+
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--surface); padding: 10px 16px;
+           border-radius: 10px; box-shadow: var(--pop); z-index: 60; max-width: 90vw; }
 </style>
 </head>
 <body>
 
-<header id="top" hidden>
-  <div class="bar">
-    <div class="wordmark">etchmem<small>console</small></div>
+<div id="gate" hidden>
+  <form class="card" id="gate-form">
+    <div class="brand" style="padding:0 0 14px"><i></i>etchmem</div>
+    <h1>Sign in</h1>
+    <p class="lede">Enter the admin key or your UI token.</p>
+    <label for="gate-key">Key</label>
+    <input id="gate-key" type="password" autocomplete="off">
+    <div id="gate-msg" class="note bad" style="margin-top:12px" hidden></div>
+    <button class="btn primary" style="margin-top:16px;width:100%;justify-content:center">Open console</button>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <aside id="side">
+    <div class="brand"><i></i>etchmem</div>
     <nav id="nav"></nav>
-    <div class="who" id="who"></div>
-  </div>
-</header>
+    <div class="side-foot" id="who"></div>
+  </aside>
+  <main id="main"><div id="view"></div></main>
+</div>
 
-<main>
-  <div id="gate" class="card" hidden>
-    <h1>etchmem console</h1>
-    <p class="lede" style="margin-bottom:8px">Enter the admin key or your UI token.</p>
-    <form id="gate-form">
-      <label for="gate-key">Key</label>
-      <input id="gate-key" type="password" autocomplete="off">
-      <div id="gate-msg" class="note bad" style="margin-top:12px" hidden></div>
-      <div class="row" style="margin-top:14px"><button class="btn primary">Open</button></div>
-    </form>
-  </div>
-  <div id="view"></div>
-</main>
-
-<aside id="drawer" hidden></aside>
-<div id="toast" hidden></div>
+<div id="scrim" hidden data-act="close"></div>
+<aside id="drawer" hidden aria-label="Belief"></aside>
+<div id="toast" hidden role="status"></div>
 
 <script>
 "use strict";
@@ -172,20 +273,49 @@
 const $ = (s, el) => (el || document).querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g,
   c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const when = t => t ? new Date(t * 1000).toLocaleString(undefined,
-  { dateStyle: "medium", timeStyle: "short" }) : "";
+const when = t => t ? new Date(t * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+function ago(t) {
+  if (!t) return "";
+  const s = Date.now() / 1000 - t;
+  const txt = s < 90 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago"
+    : s < 86400 * 30 ? Math.round(s / 86400) + " d ago" : new Date(t * 1000).toLocaleDateString(undefined, { dateStyle: "medium" });
+  return `<span title="${esc(when(t))}">${txt}</span>`;
+}
 const words = p => String(p || "").replace(/_/g, " ");
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const kindTag = k => `<span class="tag ${esc(k || "fact")}">${esc(k || "fact")}</span>`;
+function hl(text, q) {
+  const out = esc(text), terms = (q || "").toLowerCase().match(/[\p{L}\p{N}]{2,}/gu);
+  if (!terms) return out;
+  const re = new RegExp("(" + [...new Set(terms)].map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "gi");
+  return out.replace(re, "<mark>$1</mark>");
+}
+const ICON = {
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  review: '<path d="M9 11.5 11.5 14 16 9"/><rect x="3.5" y="3.5" width="17" height="17" rx="4"/>',
+  instructions: '<path d="M4 20h4L19 9l-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/>',
+  trace: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5V14a4 4 0 0 0 4 4h5.5"/>',
+  agents: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 5a3.5 3.5 0 0 1 0 6.5M18 14.8c1.9.7 3.1 2.4 3.5 5.2"/>',
+  config: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
+  activity: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  down: '<path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/>',
+  back: '<path d="M19 12H5m0 0 6-6m-6 6 6 6"/>',
+};
+const icon = n => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[n]}</svg>`;
+
 const KEY = "etchmem_api_key";
 const getKey = () => { try { return sessionStorage.getItem(KEY) || ""; } catch { return ""; } };
 const setKey = k => { try { k ? sessionStorage.setItem(KEY, k) : sessionStorage.removeItem(KEY); } catch {} };
 
-const S = { me: null, tab: "knowledge", config: null, catalogue: null, inboxCount: 0,
-            k: { collection: "all", kind: "", scope: "", q: "", as: "" },
-            t: { agent: "", experience: false }, i: { type: "" } };
+const S = { me: null, tab: "search", config: null, cat: null, inboxCount: 0,
+            s: { q: "", collection: "", kind: "", scope: "", entity_type: "", property: "", status: "", origin: "", as: "", limit: 20 },
+            r: { type: "", q: "", src: "", cap: 100, sel: null, checked: new Set(), items: [], counts: {}, total: 0, mode: "" },
+            t: { agent: "", experience: false, pane: "write" },
+            tr: { id: "", tab: "timeline", data: null },
+            brief: null };
 
 class Denied extends Error {}
-async function call(path, { method = "GET", body, as, query } = {}) {
+async function call(path, { method = "GET", body, as, query, blob } = {}) {
   const url = new URL(path, window.location.href);
   for (const [k, v] of Object.entries(query || {})) {
     for (const x of [].concat(v)) if (x !== "" && x != null) url.searchParams.append(k, x);
@@ -201,7 +331,7 @@ async function call(path, { method = "GET", body, as, query } = {}) {
     try { const j = await r.json(); detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); } catch {}
     throw new Error(detail);
   }
-  return r.json();
+  return blob ? r.blob() : r.json();
 }
 let toastTimer;
 function toast(msg) {
@@ -210,14 +340,13 @@ function toast(msg) {
 }
 async function guard(fn) {
   try { return await fn(); }
-  catch (e) { if (e instanceof Denied) { signOut(e.message); } else { toast(e.message); } }
+  catch (e) { if (e instanceof Denied) signOut(e.message); else { console.error(e); toast(e.message); } }
 }
 
-// ── sign-in ──────────────────────────────────────────────────────────────
+// ── sign-in and shell ────────────────────────────────────────────────────
 function signOut(msg) {
   setKey(""); S.me = null;
-  $("#top").hidden = true; $("#view").innerHTML = ""; closeDrawer();
-  $("#gate").hidden = false;
+  $("#app").hidden = true; closeDrawer(); $("#gate").hidden = false;
   $("#gate-msg").hidden = !msg; $("#gate-msg").textContent = msg || "";
   $("#gate-key").value = ""; $("#gate-key").focus();
 }
@@ -229,472 +358,711 @@ async function start() {
   catch (e) { return signOut(e instanceof Denied && !getKey() ? "" : e.message); }
   if (me.kind === "agent") return signOut("This is an agent key. The console needs the admin key or a UI token.");
   S.me = me;
-  $("#gate").hidden = true; $("#top").hidden = false;
-  await refreshShared();
-  show(location.hash.slice(1) || "knowledge");
+  $("#gate").hidden = true; $("#app").hidden = false;
+  await guard(refreshShared);
+  route();
 }
 async function refreshShared() {
-  const [config, inbox] = await Promise.all([call("v1/config"), call("v1/inbox", { query: { limit: 1 } })]);
-  S.config = config; S.inboxCount = inbox.total;
+  const [config, inbox, cat] = await Promise.all([
+    call("v1/config"), call("v1/inbox", { query: { limit: 1 } }), call("v1/catalogue")]);
+  S.config = config; S.inboxCount = inbox.total; S.cat = cat;
   if (!S.t.agent && config.agents.length) S.t.agent = config.agents[0].name;
-  renderTop();
+  renderNav();
 }
-const TABS = [["knowledge", "Knowledge"], ["train", "Train"], ["inbox", "Inbox"],
-              ["agents", "Agents"], ["config", "Configuration"], ["activity", "Activity"]];
-function renderTop() {
-  $("#nav").innerHTML = TABS.map(([id, name]) =>
-    `<button data-tab="${id}" class="${S.tab === id ? "on" : ""}">${name}${
-      id === "inbox" && S.inboxCount ? `<span class="count">${S.inboxCount}</span>` : ""}${
-      id === "config" && S.config.error.length ? `<span class="count">!</span>` : ""}</button>`).join("");
-  const name = S.me.kind === "open" ? "no key set" : S.me.name;
-  $("#who").innerHTML = `<b>${esc(name)}</b> · config <span class="mono">${esc(S.config.version)}</span>` +
-    (S.me.kind === "open" ? "" : `<a data-act="signout">Sign out</a>`);
+const TABS = [["search", "Search"], ["review", "Review"], 
+              null, ["agents", "Agents"], ["config", "Configuration"], ["activity", "Activity"]];
+function renderNav() {
+  const cols = S.cat ? S.cat.collections.filter(c => c.name !== "all") : [];
+  const inCol = S.tab === "search" && S.s.collection;
+  // At most NAV_COLS in the sidebar: the one in use, those used lately, then the largest.
+  const recent = recentCols(), order = c => { const i = recent.indexOf(c.name); return c.name === inCol ? -1 : i < 0 ? 1e6 - c.total : i; };
+  const shown = cols.slice().sort((a, b) => order(a) - order(b)).slice(0, NAV_COLS).sort((a, b) => a.name.localeCompare(b.name));
+  const colNav = cols.length ? `<div class="nav-h">Collections</div>` + shown.map(c =>
+    `<button class="nav ${inCol === c.name ? "on" : ""}" data-act="col" data-v="${esc(c.name)}" title="${esc(c.description || "")}"><span class="wrap">${esc(c.name)}</span><span class="n quiet">${c.total}</span></button>`).join("")
+    + (cols.length > shown.length ? `<button class="nav" data-act="cols"><span class="faint">All collections</span><span class="n quiet">${cols.length}</span></button>` : "") : "";
+  $("#nav").innerHTML = TABS.map(t => t === null ? `${colNav}<div class="nav-h">Setup</div>` :
+    `<button class="nav ${S.tab === t[0] && !(t[0] === "search" && inCol) ? "on" : ""}" data-tab="${t[0]}">${icon(t[0])}<span>${t[1]}</span>${
+      t[0] === "review" && S.inboxCount ? `<span class="n">${S.inboxCount}</span>` : ""}${
+      t[0] === "config" && S.config && S.config.error.length ? `<span class="n bad">!</span>` : ""}</button>`).join("");
+  if (!S.config) return;
+  $("#who").innerHTML = `<b>${esc(S.me.kind === "open" ? "No key set" : S.me.name)}</b>
+    config <span class="mono">${esc(S.config.version)}</span>${
+    S.me.kind === "open" ? "" : ` · <a data-act="signout">Sign out</a>`}`;
 }
-function show(tab) {
-  if (!TABS.some(([id]) => id === tab)) tab = "knowledge";
-  S.tab = tab; history.replaceState(null, "", "#" + tab);
-  renderTop(); closeDrawer();
+const NAV_COLS = 6;
+function recentCols() { try { return JSON.parse(localStorage.getItem("etchmem_recent_cols") || "[]"); } catch { return []; } }
+function useCol(name) {
+  S.s.collection = name;
+  if (name) { try { localStorage.setItem("etchmem_recent_cols", JSON.stringify([name, ...recentCols().filter(x => x !== name)].slice(0, 20))); } catch {} }
+}
+function openCollections() {
+  const d = $("#drawer"); d.hidden = false; $("#scrim").hidden = false;
+  d.innerHTML = `<div class="d-head"><div class="row"><h1>Collections</h1>
+      <button class="btn ghost sm right" data-act="close">Close <kbd>Esc</kbd></button></div>
+    <input id="c-q" type="search" placeholder="Find a collection…" style="margin-top:12px" autocomplete="off" aria-label="Find a collection"></div>
+    <div class="d-body" id="c-list" style="padding:0"></div>`;
+  renderCollections(""); $("#c-q").focus();
+}
+function renderCollections(q) {
+  q = q.trim().toLowerCase();
+  const all = S.cat.collections.filter(c => c.name !== "all" && (!q || (c.name + " " + (c.description || "")).toLowerCase().includes(q)));
+  $("#c-list").innerHTML = all.slice(0, 200).map(c => `<div class="qi" style="grid-template-columns:minmax(0,1fr) auto" data-act="col" data-v="${esc(c.name)}" tabindex="0">
+      <div><b>${hl(c.name, q)}</b>${c.description ? `<div class="muted small wrap">${hl(c.description, q)}</div>` : ""}</div>
+      <div class="faint small">${plural(c.total, "belief")}</div></div>`).join("")
+    + (all.length > 200 ? `<div class="empty">${all.length - 200} more. Type to narrow.</div>` : "")
+    || `<div class="empty">No collection matches.</div>`;
+}
+function go(hash) { if (location.hash.slice(1) === hash) route(); else location.hash = hash; }
+function route() {
+  const [tab, ...rest] = (location.hash.slice(1) || "search").split("/");
+  const known = TABS.some(t => t && t[0] === tab) ? tab : "search";
+  S.tab = known;
+  renderNav(); closeDrawer();
   $("#view").innerHTML = `<div class="empty">Loading…</div>`;
-  guard(VIEWS[tab]);
+  window.scrollTo(0, 0);
+  guard(VIEWS[known]);
 }
+window.addEventListener("hashchange", () => { if (S.me) route(); });
 
-// ── Knowledge ────────────────────────────────────────────────────────────
-async function viewKnowledge() {
-  const k = S.k, as = k.as || undefined;
-  const cat = await call("v1/catalogue", { as });
-  if (!cat.collections.some(c => c.name === k.collection)) k.collection = (cat.collections[0] || {}).name || "";
-  const col = cat.collections.find(c => c.name === k.collection);
-  const data = col ? await call("v1/etches", { as, query: {
-    collection: k.collection, kind: k.kind, scope: k.scope, limit: 2000 } }) : { etches: [], total: 0 };
-  const q = k.q.trim().toLowerCase();
-  const rows = data.etches.filter(e => !q || [e.entity_name, e.property, e.current_value, e.narrative,
-    ...(e.details || []).map(d => d.detail)].join(" ").toLowerCase().includes(q));
-  const subjects = new Map();
-  for (const e of rows) {
-    const key = e.entity_name + "\u0000" + (e.scope || "");
-    if (!subjects.has(key)) subjects.set(key, { name: e.entity_name, type: e.entity_type, scope: e.scope, rows: [] });
-    subjects.get(key).rows.push(e);
-  }
-  const by = col ? col.by_kind : {};
-  const kinds = [["", "All", col ? col.total : 0], ["fact", "Facts", by.fact || 0],
-                 ["instruction", "Instructions", by.instruction || 0], ["experience", "Experience", by.experience || 0]];
+// ── Search ───────────────────────────────────────────────────────────────
+function viewSearch() {
+  const s = S.s;
   $("#view").innerHTML = `
-    <h1>Knowledge</h1>
-    <p class="lede">What the company knows, by collection and kind. Only approved knowledge is listed here; proposals wait in the Inbox.</p>
-    ${k.as ? `<div class="note info">You see exactly what the agent <b>${esc(k.as)}</b> can read. <a data-act="k-as" data-v="" style="cursor:pointer">Back to the full view</a></div>` : ""}
-    <div class="cols">
-      <div class="card side">
-        <h2>Collections</h2>
-        ${cat.collections.map(c => `<button data-act="k-col" data-v="${esc(c.name)}" class="${c.name === k.collection ? "on" : ""}"
-            title="${esc(c.description)}"><span>${esc(c.name)}</span><span class="n">${c.total}</span></button>`).join("")
-          || `<div class="muted small">This agent reads no collection.</div>`}
-        <label for="k-as">View as</label>
-        <select id="k-as" data-change="k-as">
-          <option value="">Everything (admin)</option>
-          ${S.config.agents.filter(a => !a.unknown).map(a =>
-            `<option value="${esc(a.name)}" ${a.name === k.as ? "selected" : ""}>Agent: ${esc(a.name)}</option>`).join("")}
-        </select>
-      </div>
-      <div>
-        <div class="card">
-          <div class="row">
-            <div class="chips">${kinds.map(([v, n, c]) =>
-              `<button class="chip ${k.kind === v ? "on" : ""}" data-act="k-kind" data-v="${v}">${n} ${c}</button>`).join("")}</div>
-            <select class="right" style="width:160px" data-change="k-scope" aria-label="Scope">
-              <option value="">All scopes</option>
-              ${cat.scopes.map(s => `<option ${s.scope === k.scope ? "selected" : ""}>${esc(s.scope)}</option>`).join("")}
-            </select>
-            <input type="search" style="width:180px" placeholder="Filter…" value="${esc(k.q)}" data-input="k-q" aria-label="Filter">
-          </div>
-          ${col && col.description ? `<p class="muted small" style="margin-top:10px">${esc(col.description)}</p>` : ""}
-        </div>
-        <div class="card" id="k-list">
-          ${subjects.size ? [...subjects.values()].map(s => `
-            <div class="subject">
-              <div class="name">${esc(s.name)} <span class="tag">${esc(s.type || "subject")}</span>
-                <span class="faint small">${esc(s.scope || "")}</span></div>
-              ${s.rows.map(factRow).join("")}
-            </div>`).join("") : `<div class="empty">Nothing here${q ? " matches the filter" : " yet"}.</div>`}
-          ${data.total > data.etches.length ? `<p class="muted small">Showing ${data.etches.length} of ${data.total}. Narrow by scope or kind.</p>` : ""}
-        </div>
-      </div>
-    </div>`;
+    <div class="row" style="margin-bottom:16px"><div class="grow"><h1>What do we know?</h1>
+      <p class="lede">Search everything agents may use. Only approved knowledge is listed; proposals wait in Review.</p></div>
+      <button class="btn primary" data-act="w-new">Add knowledge</button></div>
+    <div class="hero">${icon("search")}
+      <input id="s-q" type="search" placeholder="A product, a customer, a rule, a question…" value="${esc(s.q)}" autocomplete="off" aria-label="Search">
+      <span class="hint"><kbd>/</kbd> to focus</span></div>
+    <div id="s-sug" class="sug row"></div>
+    <div id="s-filters" class="filters row"></div>
+    <div id="s-out"></div>`;
+  $("#s-q").focus();
+  return runSearch();
 }
-function factRow(e) {
-  const active = (e.values || []).filter(v => v.active !== false);
-  const detail = Object.fromEntries((e.details || []).map(d => [String(d.value).toLowerCase(), d.detail]));
-  const vals = active.length > 1 ? active.map(v => v.value) : [e.current_value];
-  return `<div class="belief" data-act="open" data-v="${esc(e.id)}" tabindex="0">
-    <div class="p">${esc(words(e.property))}</div>
-    <div class="v wrap">${vals.map(v => `<div><b>${esc(v)}</b>${
-      detail[String(v).toLowerCase()] ? `<span class="d">${esc(detail[String(v).toLowerCase()])}</span>` : ""}</div>`).join("")}</div>
-    <div>${kindTag(e.kind)} ${e.status === "contested" ? `<span class="tag warn">contested</span>` : ""}</div>
-  </div>`;
+// [state key, chip label, how a value is shown]
+const FILTERS = [["collection", "Collection"], ["scope", "Scope"], ["entity_type", "Subject type"], ["property", "Property"],
+                 ["origin", "Origin", v => v === "maintainer" ? "written by people" : "learned by agents"],
+                 ["status", "Status", () => "disputed"], ["as", "Seen as agent"]];
+// Words typed into the search box that name a scope, a collection, a property… become filters.
+function suggestions(q) {
+  const word = (q.trim().split(/\s+/).pop() || "").toLowerCase();
+  if (word.length < 2) return [];
+  const pool = [
+    ...[...new Set(S.cat.properties.map(p => p.kind))].map(v => ["kind", "Kind", v]),
+    ...S.config.entities.map(e => ["entity_type", "Subject type", e.type]),
+    ...S.cat.collections.filter(c => c.name !== "all").map(c => ["collection", "Collection", c.name]),
+    ...S.cat.scopes.map(x => ["scope", "Scope", x.scope]),
+    ...S.config.properties.map(p => ["property", "Property", p.name]),
+    ...S.config.agents.filter(a => !a.unknown).map(a => ["as", "Seen as agent", a.name]),
+    ["status", "Status", "contested"], ["origin", "Origin", "maintainer"], ["origin", "Origin", "learned"]];
+  const shown = (k, v) => k === "status" ? "disputed" : k === "origin" ? (v === "maintainer" ? "written by people" : "learned by agents") : words(v);
+  return pool.filter(([k, , v]) => v && S.s[k] !== v && shown(k, v).toLowerCase().split(/[\s-]+/).some(t => t.startsWith(word)))
+    .slice(0, 5).map(([k, label, v]) => ({ k, v, label, text: shown(k, v) }));
+}
+function renderSuggestions() {
+  const box = $("#s-sug"); if (!box) return;
+  const list = suggestions(S.s.q);
+  box.innerHTML = list.length ? `<span class="faint small">Narrow to</span>${list.map((x, i) =>
+    `<button class="chip add" data-act="s-pick" data-f="${x.k}" data-v="${esc(x.v)}">${x.label}: <b>${esc(x.text)}</b>${i === 0 ? `<kbd>Tab</kbd>` : ""}</button>`).join("")}` : "";
+}
+function pickSuggestion(k, v) {
+  if (k === "collection") useCol(v); else S.s[k] = v;
+  S.s.q = S.s.q.trim().split(/\s+/).slice(0, -1).join(" ");
+  const box = $("#s-q"); box.value = S.s.q; box.focus();
+  renderSuggestions(); guard(runSearch);
+}
+let searchSeq = 0;
+async function runSearch(more) {
+  const s = S.s, seq = ++searchSeq;
+  if (!more) s.limit = 20;
+  const data = await call("v1/search", { as: s.as || undefined, query: {
+    q: s.q, collection: s.collection, kind: s.kind, scope: s.scope, entity_type: s.entity_type,
+    property: s.property, status: s.status, origin: s.origin, limit: s.limit } });
+  if (seq !== searchSeq || S.tab !== "search") return;
+  renderNav();
+  const f = data.facets, sum = o => Object.values(o).reduce((a, b) => a + b, 0);
+  const field = (name, label, values, counts) => {
+    const all = [...new Set([...values, ...(s[name] ? [s[name]] : [])])].filter(Boolean).sort();
+    if (!all.length) return "";
+    return `<label>${label}</label><select data-f="${name}" aria-label="${label}"><option value="">Any</option>
+      ${all.map(v => `<option value="${esc(v)}" ${v === s[name] ? "selected" : ""}>${esc(words(v))}${counts && counts[v] ? ` (${counts[v]})` : ""}</option>`).join("")}</select>`;
+  };
+  // Only the kinds this memory actually holds.
+  const present = [...new Set([...S.cat.properties.map(p => p.kind), ...(s.kind ? [s.kind] : [])])].sort();
+  const kinds = present.length > 1 ? [["", "All", s.kind ? null : data.total], ...present.map(k => [k, k.charAt(0).toUpperCase() + k.slice(1), f.kind[k]])] : [];
+  const set = FILTERS.filter(([k]) => s[k]);
+  $("#s-filters").innerHTML = `
+    ${kinds.length ? `<div class="seg" role="tablist">${kinds.map(([v, n, c]) => `<button class="${s.kind === v ? "on" : ""}" data-act="s-kind" data-v="${v}">${n}${c != null ? `<span class="c">${c}</span>` : ""}</button>`).join("")}</div>` : ""}
+    ${set.map(([k, label, show]) => `<button class="chip" data-act="s-drop" data-v="${k}" title="Remove this filter">${label}: <b>${esc(show ? show(s[k]) : words(s[k]))}</b><span aria-hidden="true">×</span></button>`).join("")}
+    <details class="menu"><summary class="btn sm ${set.length ? "" : "ghost"}">${icon("config")}Filter</summary>
+      <div class="pop left form">
+        ${S.cat.collections.length > 30 ? `<label>Collection</label><input type="text" list="f-cols" data-f="collection" value="${esc(s.collection)}" placeholder="type to find" aria-label="Collection">
+          <datalist id="f-cols">${S.cat.collections.filter(c => c.name !== "all").map(c => `<option value="${esc(c.name)}">`).join("")}</datalist>`
+          : field("collection", "Collection", S.cat.collections.map(c => c.name).filter(n => n !== "all"))}
+        ${field("scope", "Scope", S.cat.scopes.map(x => x.scope), f.scope)}
+        ${field("entity_type", "Subject type", [...Object.keys(f.entity_type), ...S.config.entities.map(e => e.type)], f.entity_type)}
+        ${field("property", "Property", [...Object.keys(f.property), ...S.config.properties.map(p => p.name)], f.property)}
+        <label>Origin</label><select data-f="origin" aria-label="Origin"><option value="">Any</option>
+          <option value="maintainer" ${s.origin === "maintainer" ? "selected" : ""}>Written by people</option>
+          <option value="learned" ${s.origin === "learned" ? "selected" : ""}>Learned by agents</option></select>
+        <label>Status</label><select data-f="status" aria-label="Status"><option value="">Any</option>
+          <option value="contested" ${s.status === "contested" ? "selected" : ""}>Disputed only</option></select>
+        ${field("as", "See what one agent sees", S.config.agents.filter(a => !a.unknown).map(a => a.name))}
+      </div></details>
+    ${set.length > 1 ? `<button class="btn ghost sm" data-act="s-clear">Clear all</button>` : ""}`;
+  const active = set.length > 0 || !!s.kind;
+  const head = data.total
+    ? `${plural(data.total, "belief")} about ${plural(data.subjects_total, "subject")}${s.q ? ` for “${esc(s.q)}”` : ", newest first"}${
+        s.as ? ` · as <b>${esc(s.as)}</b> sees it` : ""}`
+    : "";
+  $("#s-out").innerHTML = `
+    ${head ? `<div class="sum">${head}</div>` : ""}
+    ${data.subjects.map(x => subjectCard(x, s.q)).join("") || `<div class="card empty"><b>${s.q || active ? "Nothing matches" : "Nothing is known yet"}</b>${
+      s.q || active ? "Try fewer words or clear a filter." : "Knowledge appears here once agents deposit signals or someone adds it with Add knowledge."}</div>`}
+    ${data.subjects_total > data.subjects.length ? `<div style="text-align:center;margin-top:14px"><button class="btn" data-act="s-more">Show more subjects (${data.subjects_total - data.subjects.length} left)</button></div>` : ""}`;
+}
+// A narrative written by etchmem itself ("Subject — property: value") only repeats the value.
+const told = e => { const n = (e.narrative || e.note || "").trim(); return n && !/^.{1,120} — [^:]{1,80}: /.test(n) ? n : ""; };
+function activeValues(b, q) {
+  const active = (b.values || []).filter(v => v.active !== false).map(v => v.value);
+  const detail = Object.fromEntries((b.details || []).map(d => [String(d.value).toLowerCase(), d.detail]));
+  const out = (active.length ? active : [b.current_value]).map(v => ({ value: v, detail: detail[String(v).toLowerCase()] || "" }));
+  const terms = (q || "").toLowerCase().match(/[\p{L}\p{N}]{2,}/gu);
+  if (!terms) return out;
+  // The values that hold the words searched for come first.
+  const hits = v => { const t = (v.value + " " + v.detail).toLowerCase(); return terms.filter(x => t.includes(x)).length; };
+  return out.map((v, i) => [v, hits(v), i]).sort((a, b) => b[1] - a[1] || a[2] - b[2]).map(x => x[0]);
+}
+function valueHtml(v, q, clamp) {
+  const whole = v.detail && v.detail.toLowerCase().startsWith(String(v.value).toLowerCase());
+  return `<div class="val">${whole ? "" : `<div class="val-l wrap">${hl(v.value, q)}</div>`}${
+    v.detail ? `<div class="val-d wrap ${clamp ? "clamp" : "pre"}">${hl(v.detail, q)}</div>` : ""}</div>`;
+}
+function subjectCard(x, q) {
+  return `<section class="card subj">
+    <div class="subj-h"><span class="av">${esc((x.entity_name || "?").trim().charAt(0).toUpperCase())}</span>
+      <b class="wrap">${hl(x.entity_name, q)}</b>${x.entity_type ? `<span class="tag line">${esc(x.entity_type)}</span>` : ""}
+      <span class="right faint small">${esc(x.scope || "")} · ${plural(x.beliefs.length, "belief")}</span></div>
+    ${x.beliefs.map(b => {
+      const vals = activeValues(b, q), shown = vals.slice(0, 3), ev = b.evidence || {};
+      return `<div class="b" data-act="peek" data-v="${esc(b.id)}" tabindex="0" role="button">
+        <div class="b-p">${hl(words(b.property), q)}</div>
+        <div>${shown.map(v => valueHtml(v, q, true)).join("")}${vals.length > shown.length ? `<div class="faint small" style="margin-top:6px">+ ${vals.length - shown.length} more</div>` : ""}</div>
+        <div class="b-m"><div class="row">${b.status === "contested" ? `<span class="tag warn">disputed</span>` : ""}${
+          b.match === "meaning" ? `<span class="tag line" title="Found by meaning, not by these words">related</span>` : ""}${kindTag(b.kind)}</div>
+          <div>${ev.signals ? plural(ev.signals, "signal") + " · " : ""}${b.origin === "learned" ? "learned" : "by people"}</div>
+          <div>${ago(b.updated_at)}</div></div>
+      </div>`; }).join("")}
+  </section>`;
 }
 
-async function openEtch(id) {
-  const d = $("#drawer"); d.hidden = false; d.innerHTML = `<div class="empty">Loading…</div>`;
+// ── the belief panel: what is in force and its whole story ───────────────
+function evHtml(t) {
+  const cls = t.type === "decision" ? (t.title === "Approved" ? "decision ok" : "decision bad") : t.type;
+  const changed = t.type === "version" && t.previous != null && t.previous !== t.text;
+  return `<div class="ev ${cls}">
+    <div class="ev-t">${when(t.at)}${t.actor ? " · " + esc(t.actor) : ""}</div>
+    <div class="ev-h">${esc(t.title)}</div>
+    ${changed ? `<div class="ev-x"><s class="faint">${esc(t.previous)}</s> → <b>${esc(t.text)}</b></div>`
+      : t.text ? `<div class="ev-x">${t.type === "signal" ? "“" + esc(t.text) + "”" : esc(t.text)}</div>` : ""}
+    ${told(t) ? `<div class="ev-x small">${esc(told(t))}</div>` : ""}</div>`;
+}
+const STANDING = { approved: ["In force", "ok"], candidate: ["Held for review", "warn"], rejected: ["Rejected", "bad"], not_reviewed: ["Not in force", ""] };
+async function openPeek(id, tab) {
+  const d = $("#drawer"); d.hidden = false; $("#scrim").hidden = false;
+  d.innerHTML = `<div class="d-body empty">Loading…</div>`;
   await guard(async () => {
-    const x = await call(`v1/etch/${encodeURIComponent(id)}/dossier`);
-    const e = x.etch, active = (e.values || []).filter(v => v.active !== false);
-    const vals = active.length ? active.map(v => v.value) : [e.current_value];
-    d.innerHTML = `
-      <button class="btn small close" data-act="close">Close</button>
-      <h2>${esc(e.scope || "")}</h2>
-      <h1>${esc(e.entity_name)}</h1>
-      <p class="muted">${esc(words(e.property))} ${kindTag(S.config.properties.find(p => p.name === e.property)?.kind)}
-        <span class="tag ${e.status === "contested" ? "warn" : "ok"}">${esc(e.status)}</span>
-        <span class="small">v${e.version} · confidence ${Math.round(e.confidence * 100)}%</span></p>
-      <p style="margin:12px 0">${esc(e.narrative)}</p>
-      <h2 style="margin-top:18px">In force</h2>
-      ${vals.map(v => {
-        const det = (e.details || []).find(x => String(x.value).toLowerCase() === String(v).toLowerCase());
-        return `<div class="item"><div class="text"><b>${esc(v)}</b></div>
-          ${det ? `<div class="wrap">${esc(det.detail)}</div>` : ""}
-          <div class="acts"><button class="btn small danger" data-act="retire" data-etch="${esc(e.id)}" data-v="${esc(v)}">Retire</button></div></div>`;
-      }).join("")}
-      <h2 style="margin-top:18px">Stated by</h2>
-      ${x.claims.map(c => `<div class="item"><div class="text">${c.polarity === "asserted" ? "" : `<span class="tag bad">${esc(c.polarity)}</span> `}${esc(c.value)}</div>
-        <div class="meta">${c.sources.map(esc).join(", ")} · ${c.evidence_signal_ids.length} signal${c.evidence_signal_ids.length === 1 ? "" : "s"} · ${when(c.event_time)}</div></div>`).join("")}
-      <h2 style="margin-top:18px">Source texts</h2>
-      ${x.signals_omitted ? `<p class="muted small">Hidden: anonymization is on.</p>` :
-        x.signals.slice(0, 8).map(s => `<blockquote>${esc(s.content.slice(0, 600))}${s.content.length > 600 ? "…" : ""}
-          <div class="meta small muted">${esc(s.source)} · ${when(s.occurred_at || s.created_at)}</div></blockquote>`).join("") || `<p class="muted small">None kept.</p>`}
-      <h2 style="margin-top:18px">History</h2>
-      <div class="scroll"><table>${x.versions.slice().reverse().map(v => `<tr><td class="mono">v${v.version}</td>
-        <td class="wrap">${esc(v.current_value)}</td><td class="small muted">${when(v.created_at)}</td></tr>`).join("")}</table></div>
-      <p class="mono faint wrap" style="margin-top:14px">${esc(e.id)}</p>`;
+    S.peekData = await call(`v1/etch/${encodeURIComponent(id)}/trace`);
+    S.peek = S.peekData.belief; S.peekTab = tab || "overview";
+    renderPeek();
   });
 }
-function closeDrawer() { $("#drawer").hidden = true; }
-
-// ── Train ────────────────────────────────────────────────────────────────
-function writableKinds() { return S.config.properties.filter(p => p.kind !== "fact"); }
-async function viewTrain() {
-  const agents = S.config.agents.filter(a => !a.unknown), t = S.t;
-  const agent = agents.find(a => a.name === t.agent);
-  const kinds = t.experience ? "instruction,experience" : "instruction";
-  const brief = await call("v1/brief", { as: agent ? agent.name : undefined, query: { kind: kinds } });
-  S.brief = brief;
-  const cols = agent ? S.config.collections.filter(c => agent.reads.includes(c.name)) : [];
-  const scopes = [...new Set([
-    ...cols.filter(c => !c.kinds.length || c.kinds.includes("instruction")).flatMap(c => c.scopes),
-    ...brief.sections.map(s => s.scope)])].filter(s => s && !/[*?\[]/.test(s));
-  const props = writableKinds();
-  $("#view").innerHTML = `
-    <h1>Train</h1>
-    <p class="lede">Write what an agent must follow. What you save here is in force at once, carries your name, and reaches the agent the next time it loads its brief.</p>
-    <div class="card row">
-      <div class="grow" style="max-width:300px">
-        <select data-change="t-agent" aria-label="Agent">
-          <option value="">All agents (every instruction)</option>
-          ${agents.map(a => `<option ${a.name === t.agent ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
-        </select>
+function renderPeek() {
+  const x = S.peekData, e = x.belief, c = x.counts, p = x.policy, tab = S.peekTab;
+  const rule = p.review === "required" ? "Every new value needs approval"
+    : (p.min_sources > 1 || p.min_signals > 1) ? `Used after ${p.min_sources} source(s) and ${p.min_signals} signal(s)` : "Used as soon as stated";
+  const quotes = x.signals.filter(s => s.content).slice(-3).reverse();
+  const panes = {
+    overview: () => `<div class="stack">
+      <div>${e.state === "deprecated" ? `<p class="muted">Nothing is in force: every value was retired or rejected.</p>` :
+        activeValues(e).map(v => `<div class="inforce">${valueHtml(v, "", false)}
+          <div class="acts"><button class="btn sm" data-act="w-edit" data-v="${esc(v.value)}">Edit</button>
+            <button class="btn sm danger" data-act="retire" data-etch="${esc(e.id)}" data-v="${esc(v.value)}">Retire</button></div></div>`).join("")}
+        <button class="btn sm ghost" style="margin-top:8px" data-act="w-more">+ Add another value</button></div>
+      <div class="stats">
+        <div class="stat"><b>${Math.round(e.confidence * 100)}%</b><span>confidence</span></div>
+        <div class="stat"><b>${c.signals}</b><span>signals</span></div>
+        <div class="stat"><b>${c.sources}</b><span>sources</span></div>
+        <div class="stat"><b>${c.decisions}</b><span>decisions</span></div>
       </div>
-      <div class="muted small grow">${agent
-        ? `${esc(agent.description || "")} Reads: ${agent.reads.map(r => `<span class="tag">${esc(r)}</span>`).join(" ") || "nothing"}`
-        : "Choose an agent to see and edit exactly what it is told."}</div>
-      <label style="margin:0" class="row"><input type="checkbox" data-change="t-exp" ${t.experience ? "checked" : ""}> also show experience</label>
+      ${told(e) ? `<div><h3>Why</h3><p class="wrap" style="margin-top:6px">${esc(told(e))}</p></div>` : ""}
+      <div><h3>Evidence</h3>${x.signals_omitted ? `<p class="muted small" style="margin-top:6px">Source texts are hidden: anonymization is on.</p>` :
+        quotes.map(s => `<blockquote style="margin-top:10px">${esc(s.content.slice(0, 420))}${s.content.length > 420 ? "…" : ""}<div class="faint small" style="margin-top:4px;white-space:normal">${esc(s.source)} · ${when(s.occurred_at || s.received_at)}</div></blockquote>`).join("")
+        || `<p class="muted small" style="margin-top:6px">No source text is kept.</p>`}</div>
+      <div><h3 style="margin-bottom:10px">Record</h3>
+        <dl class="kv"><dt>Rule</dt><dd>${esc(rule)}</dd><dt>First recorded</dt><dd>${when(e.created_at)}</dd>
+          <dt>Last changed</dt><dd>${when(e.updated_at)}</dd><dt>Configuration</dt><dd class="mono">${esc(x.system.config)}</dd>
+          <dt>Identifier</dt><dd class="mono">${esc(e.id)}</dd>
+          <dt>Digest</dt><dd class="mono" title="SHA-256 of this record. It stays the same until something about the belief changes; a downloaded report carries it.">${esc(x.digest.value.slice(0, 20))}… <a data-act="copy" data-v="${esc(x.digest.value)}">copy</a></dd></dl></div></div>`,
+    timeline: () => `<div class="tl">${x.timeline.slice().reverse().map(evHtml).join("")}</div>`,
+    statements: () => x.claims.map(cl => { const [name, cls] = STANDING[cl.review.state] || [cl.review.state, ""]; return `<div class="inforce" style="border-left-color:var(--line-2)">
+        <div class="row"><b class="wrap grow">${esc(cl.value)}</b>${cl.polarity === "asserted" ? "" : `<span class="tag bad">${esc(cl.polarity)}</span>`}<span class="tag ${cls}">${name}</span></div>
+        ${cl.detail ? `<div class="muted small clamp" style="margin-top:2px">${esc(cl.detail)}</div>` : ""}
+        <div class="faint small" style="margin-top:6px">${cl.sources.map(esc).join(", ")} · ${plural(cl.evidence_signal_ids.length, "signal")} · first stated ${when(cl.created_at)}${
+          cl.review.decided_at ? `<br>${name === "Rejected" ? "Rejected" : "Approved"} by ${esc(cl.review.decided_by || "policy")}, ${when(cl.review.decided_at)}${cl.review.note ? ` · ${esc(cl.review.note)}` : ""}` : ""}</div></div>`; }).join("")
+      || `<p class="muted">No statement is on record.</p>`,
+    versions: () => `<div class="tl">${x.versions.slice().reverse().map(v => `<div class="ev version"><div class="ev-t">${when(v.created_at)} · ${Math.round(v.confidence * 100)}% confidence${v.status === "contested" ? " · disputed" : ""}</div>
+        <div class="ev-h">Version ${v.version}</div><div class="ev-x">${esc(v.current_value)}</div>
+        ${told(v) ? `<div class="ev-x small">${esc(told(v))}</div>` : ""}</div>`).join("")}</div>`,
+    sources: () => x.signals_omitted ? `<p class="muted">Source texts are hidden: anonymization is on.</p>` :
+      `<div class="stack">${x.signals.slice().reverse().map(s => `<div><div class="row small muted"><b style="color:var(--ink)">${esc(s.source)}</b>
+          ${s.source_record_id ? `<span>record ${esc(s.source_record_id)}</span>` : ""}<span>${when(s.received_at)}</span>
+          ${s.capture ? `<span class="tag line">${esc(s.capture)}</span>` : ""}</div>
+        <pre class="box" style="margin-top:6px">${esc(s.content || "")}</pre></div>`).join("") || `<p class="muted">No source text is kept.</p>`}</div>`,
+  };
+  const names = [["overview", "Overview"], ["timeline", "Timeline"], ["statements", `Statements ${c.claims}`], ["versions", `Versions ${c.versions}`], ["sources", `Sources ${c.signals}`]];
+  $("#drawer").innerHTML = `
+    <div class="d-head">
+      <div class="row"><span class="faint small">${esc(e.scope || "")}${e.entity_type ? " · " + esc(e.entity_type) : ""}</span>
+        <button class="btn ghost sm right" data-act="close" aria-label="Close">Close <kbd>Esc</kbd></button></div>
+      <h1 class="wrap" style="margin-top:4px">${esc(e.entity_name)}</h1>
+      <div class="row" style="margin-top:6px"><span class="muted" style="text-transform:capitalize">${esc(words(e.property))}</span>${kindTag(e.kind)}
+        <span class="tag ${e.state === "deprecated" ? "bad" : e.status === "contested" ? "warn" : "ok"}">${e.state === "deprecated" ? "no value in force" : e.status === "contested" ? "disputed" : "in force"}</span>
+        <span class="faint small">v${e.version} · changed ${ago(e.updated_at)}</span></div>
     </div>
-    ${props.length ? "" : `<div class="note warn">No property of kind <b>instruction</b> or <b>experience</b> is declared yet. Add one under <span class="mono">ext/</span> in the configuration, for example <span class="mono">- name: messaging_rule</span> with <span class="mono">kind: instruction</span>.</div>`}
-    <div class="two">
-      <div class="card">
-        <div class="row"><h2 style="margin:0">${agent ? `What ${esc(agent.name)} is told` : "All instructions"}</h2>
-          <span class="right mono faint" title="Changes exactly when the content does">brief ${esc(brief.version)} · ${brief.count} item${brief.count === 1 ? "" : "s"}</span></div>
-        ${brief.sections.map(s => `
-          <div class="subject" style="margin-top:12px">
-            <div class="name">${esc(s.subject)} <span class="faint small">${esc(s.scope || "")}</span></div>
-            ${s.items.map((i, n) => `<div class="item">
-              <div class="text wrap">${i.text && i.text.startsWith(i.label) ? esc(i.text)
-                : `<b>${esc(i.label)}</b>${i.text ? `<div>${esc(i.text)}</div>` : ""}`}</div>
-              <div class="meta">${esc(words(i.property))} · ${kindTag(i.kind)}
-                <span class="tag ${i.origin === "learned" ? "" : "ok"}">${esc(i.origin)}</span>
-                ${i.contested ? `<span class="tag warn">disputed</span>` : ""}</div>
-              <div class="acts">
-                <button class="btn small" data-act="t-edit" data-s="${esc(s.subject_id)}" data-n="${n}">Edit</button>
-                <button class="btn small danger" data-act="retire" data-etch="${esc(i.etch_id)}" data-v="${esc(i.label)}">Remove</button>
-              </div></div>`).join("")}
-          </div>`).join("") || `<div class="empty">Nothing yet. Write the first instruction on the right.</div>`}
-      </div>
-      <div>
-        <form class="card" id="t-form">
-          <h2 id="t-title">New instruction</h2>
-          <label for="t-subject">About <small>— the topic, product or task it applies to</small></label>
-          <input id="t-subject" type="text" list="t-subjects" placeholder="e.g. Cold outreach" required>
-          <datalist id="t-subjects">${[...new Set(brief.sections.map(s => s.subject))].map(s => `<option value="${esc(s)}">`).join("")}</datalist>
-          <div class="row">
-            <div class="grow"><label for="t-prop">Type</label>
-              <select id="t-prop">${props.map(p => `<option value="${esc(p.name)}" title="${esc(p.description)}">${esc(words(p.name))} (${esc(p.kind)})</option>`).join("")}</select></div>
-            <div class="grow"><label for="t-scope">Scope</label>
-              <input id="t-scope" type="text" list="t-scopes" value="${esc(scopes[0] || "")}" required>
-              <datalist id="t-scopes">${scopes.map(s => `<option value="${esc(s)}">`).join("")}</datalist></div>
-          </div>
-          <label for="t-text">Instruction</label>
-          <textarea id="t-text" placeholder="Write it as you would tell a new colleague." required></textarea>
-          <label for="t-label">Short name <small>— optional, taken from the text when empty</small></label>
-          <input id="t-label" type="text">
-          <input id="t-old" type="hidden"><input id="t-old-etch" type="hidden">
-          <div class="row" style="margin-top:14px">
-            <button class="btn primary" ${props.length ? "" : "disabled"}>Save</button>
-            <button class="btn" type="button" data-act="t-reset">Clear</button>
-          </div>
-        </form>
-        <form class="card" id="t-free">
-          <h2>Or paste text to learn from</h2>
-          <p class="muted small">Notes, a guideline, a transcript. etchmem reads it, files what it finds under the right subjects, and merges it with what is known. It appears after the next worker run.</p>
-          <label for="f-scope">Scope</label>
-          <input id="f-scope" type="text" list="t-scopes" value="${esc(scopes[0] || "")}" required>
-          <label for="f-text">Text</label>
-          <textarea id="f-text" required></textarea>
-          <div class="row" style="margin-top:14px"><button class="btn">Learn from text</button></div>
-        </form>
-        ${agent ? `<form class="card" id="t-test">
-          <h2>Ask as ${esc(agent.name)}</h2>
-          <div class="row"><input class="grow" id="q-text" type="search" placeholder="What would the agent find for…" required>
-            <button class="btn">Recall</button></div>
-          <div id="q-out"></div>
-        </form>` : ""}
-        <div class="card">
-          <div class="row"><h2 style="margin:0">Brief as text</h2><button class="btn small right" data-act="copy-brief">Copy</button></div>
-          <pre style="margin-top:10px">${esc(brief.text || "(empty)")}</pre>
-        </div>
-      </div>
+    <div class="tabs">${names.map(([id, n]) => `<button class="${tab === id ? "on" : ""}" data-act="tr-tab" data-v="${id}">${n}</button>`).join("")}</div>
+    <div class="d-body">${panes[tab]()}</div>
+    <div class="d-foot">
+      <details class="menu"><summary class="btn">${icon("down")}Download report</summary>
+        <div class="pop up">
+          <button data-act="report" data-v="${esc(e.id)}" data-format="html"><b>Provenance record</b><small>Printable, opens in a new tab. Save as PDF from there.</small></button>
+          <button data-act="report" data-v="${esc(e.id)}" data-format="json"><b>Record as JSON</b><small>The same content, machine-readable.</small></button>
+          <button data-act="report" data-v="${esc(e.id)}" data-format="prov"><b>W3C PROV-JSON</b><small>For tools that read provenance graphs.</small></button>
+        </div></details>
     </div>`;
 }
-function resetTrainForm() {
-  for (const id of ["t-subject", "t-text", "t-label", "t-old", "t-old-etch"]) $("#" + id).value = "";
-  $("#t-title").textContent = "New instruction";
+function closeDrawer() { $("#drawer").hidden = true; $("#scrim").hidden = true; }
+
+async function report(id, format) {
+  const tab = format === "html" ? window.open("about:blank", "_blank") : null;
+  try {
+    const blob = await call(`v1/etch/${encodeURIComponent(id)}/report`, { query: { format }, blob: true });
+    const url = URL.createObjectURL(blob);
+    if (tab) { tab.location = url; return; }
+    const a = document.createElement("a");
+    a.href = url; a.download = `etchmem-trace.${format === "prov" ? "prov.json" : format}`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (e) { if (tab) tab.close(); throw e; }
 }
-function editInstruction(subjectId, n) {
-  const s = S.brief.sections.find(x => x.subject_id === subjectId), i = s.items[n];
-  $("#t-subject").value = s.subject; $("#t-scope").value = s.scope || "";
-  $("#t-prop").value = i.property; $("#t-label").value = i.label; $("#t-text").value = i.text || i.label;
-  $("#t-old").value = i.label; $("#t-old-etch").value = i.etch_id;
-  $("#t-title").textContent = "Edit instruction";
-  $("#t-text").focus();
+
+// ── Review ───────────────────────────────────────────────────────────────
+const RTYPES = { candidate: "Proposed", contested: "Disputed", conflict: "Contradictions", stale: "Not confirmed lately" };
+async function viewReview() {
+  const r = S.r, all = await call("v1/inbox", { query: { limit: 500 } });
+  r.items = all.items; r.counts = all.counts; r.total = all.total; S.inboxCount = all.total; renderNav();
+  r.checked = new Set([...r.checked].filter(id => r.items.some(i => i.id === id)));
+  $("#view").innerHTML = `
+    <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Review</h1>
+      <p class="lede">What agents brought in and a person must decide: new values they propose, and knowledge that conflicts or went stale. Agents do not use a proposed value until it is approved; a rejected one stays out.</p></div>
+      <div class="faint small"><kbd>J</kbd> <kbd>K</kbd> move · <kbd>A</kbd> approve · <kbd>R</kbd> reject · <kbd>E</kbd> edit</div></div>
+    <div class="row" style="margin-bottom:12px">
+      <div class="seg"><button class="${r.type ? "" : "on"}" data-act="r-type" data-v="">All<span class="c">${all.total}</span></button>
+        ${Object.entries(RTYPES).map(([t, n]) => `<button class="${r.type === t ? "on" : ""}" data-act="r-type" data-v="${t}"><span class="dot ${t}"></span>${n}<span class="c">${all.counts[t] || 0}</span></button>`).join("")}</div>
+      ${(() => { const srcs = [...new Set(all.items.flatMap(i => i.sources || []))].sort();
+        return srcs.length > 1 || r.src ? `<select class="pill right ${r.src ? "set" : ""}" data-f="r-src" aria-label="Proposed by"><option value="">Proposed by: anyone</option>
+          ${srcs.map(x => `<option value="${esc(x)}" ${x === r.src ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : `<span class="right"></span>`; })()}
+      <input id="r-q" type="search" placeholder="Filter the queue…" value="${esc(r.q)}" style="width:220px" aria-label="Filter the queue"></div>
+    <div class="rv"><div><div class="card q" id="r-list"></div><div id="r-bulk"></div></div><div id="r-detail"></div></div>`;
+  renderQueue();
 }
-async function saveInstruction() {
-  const body = { scope: $("#t-scope").value.trim(), subject: $("#t-subject").value.trim(),
-                 property: $("#t-prop").value, text: $("#t-text").value.trim(),
-                 value: $("#t-label").value.trim() || null };
-  // The subject's type: what it already is, else the type the property is for.
-  const known = S.brief.sections.find(x => x.subject.toLowerCase() === body.subject.toLowerCase());
-  const spec = S.config.properties.find(x => x.name === body.property);
-  body.subject_type = (known && known.type) || (spec && spec.entity_types[0]) || "topic";
-  const old = $("#t-old").value, oldEtch = $("#t-old-etch").value;
+// What the filters leave, kept together by subject, at most `cap` of them on screen.
+function queueItems() {
+  const r = S.r, q = r.q.trim().toLowerCase();
+  const hit = r.items.filter(i => (!r.type || i.type === r.type) && (!r.src || (i.sources || []).includes(r.src)) &&
+    (!q || [i.entity_name, i.property, i.value, i.detail, i.a && i.a.value, i.b && i.b.value].join(" ").toLowerCase().includes(q)));
+  const first = new Map(); hit.forEach((i, n) => { const k = groupKey(i); if (!first.has(k)) first.set(k, n); });
+  hit.sort((a, b) => first.get(groupKey(a)) - first.get(groupKey(b)));
+  r.matched = hit.length;
+  return hit.slice(0, r.cap);
+}
+const groupKey = i => (i.scope || "") + "\u0000" + i.entity_id;
+function renderQueue() {
+  const r = S.r, items = queueItems();
+  if (!items.some(i => i.id === r.sel)) { r.sel = items.length ? items[0].id : null; r.mode = ""; }
+  const groups = new Map();
+  for (const i of items) { if (!groups.has(groupKey(i))) groups.set(groupKey(i), []); groups.get(groupKey(i)).push(i); }
+  r.groups = {};
+  const row = i => `<div class="qi ${i.id === r.sel ? "on" : ""}" data-act="r-sel" data-v="${esc(i.id)}">
+      <div>${i.type === "candidate" ? `<input type="checkbox" data-check="${esc(i.id)}" ${r.checked.has(i.id) ? "checked" : ""} aria-label="Select">` : `<span class="dot ${i.type}" style="margin-top:7px"></span>`}</div>
+      <div style="min-width:0"><div class="qi-h"><b>${esc(i.type === "conflict" ? `${i.a.value} ↔ ${i.b.value}` : i.value)}</b><span>${ago(i.created_at)}</span></div>
+        <div class="row small faint" style="margin-top:2px;gap:6px"><span style="text-transform:capitalize">${esc(words(i.property))}</span>·<span>${RTYPES[i.type]}</span>${
+          (i.sources || []).length ? `·<span>${i.sources.map(esc).join(", ")}</span>` : ""}</div></div></div>`;
+  let n = 0;
+  $("#r-list").innerHTML = [...groups.values()].map(g => {
+      const key = "g" + n++, cands = g.filter(i => i.type === "candidate").map(i => i.id);
+      r.groups[key] = cands;
+      return `<div class="qg">${cands.length ? `<input type="checkbox" data-group="${key}" ${cands.every(id => r.checked.has(id)) ? "checked" : ""} aria-label="Select all of ${esc(g[0].entity_name)}">` : `<span></span>`}
+        <b class="wrap">${esc(g[0].entity_name)}</b>${g[0].entity_type ? `<span class="tag line">${esc(g[0].entity_type)}</span>` : ""}<span class="faint small right">${plural(g.length, "item")}</span></div>` + g.map(row).join(""); }).join("")
+    + (r.matched > items.length ? `<div style="padding:12px;text-align:center"><button class="btn sm" data-act="r-more">Show ${Math.min(100, r.matched - items.length)} more of ${r.matched - items.length}</button></div>` : "")
+    || `<div class="empty"><b>Nothing waits for you</b>${r.q || r.type || r.src ? "No item matches this filter." : "New proposals and conflicts appear here."}</div>`;
+  const count = r.checked.size, cands = items.filter(i => i.type === "candidate");
+  $("#r-bulk").innerHTML = count ? `<div class="bulk"><b>${count} selected</b><span class="grow"></span>
+    <button class="btn sm" data-act="r-bulk" data-v="approve">Approve</button><button class="btn sm" data-act="r-bulk" data-v="reject">Reject</button>
+    <button class="btn sm" data-act="r-uncheck">Clear</button></div>`
+    : cands.length > 1 ? `<div class="faint small" style="margin:8px 2px">${plural(r.matched, "item")} · <a data-act="r-all">Select all ${cands.length} proposed</a></div>` : "";
+  renderDetail();
+  const on = $(".qi.on"); if (on) on.scrollIntoView({ block: "nearest" });
+}
+function renderDetail() {
+  const r = S.r, i = r.items.find(x => x.id === r.sel), box = $("#r-detail");
+  if (!i) { box.innerHTML = ""; return; }
+  const etch = i.type === "candidate" ? `${i.entity_id}::${i.property}` : (i.etch_id || i.id);
+  const hasTrace = i.type !== "candidate" || i.current;
+  const head = `<div class="pad" style="border-bottom:1px solid var(--line)">
+    <div class="row"><span class="tag ${i.type === "candidate" ? "instruction" : i.type === "stale" ? "" : "warn"}">${RTYPES[i.type]}</span>${kindTag(i.kind)}
+      <span class="faint small right">${esc(i.scope || "")}${i.entity_type ? " · " + esc(i.entity_type) : ""}</span></div>
+    <h1 class="wrap" style="margin-top:8px;font-size:19px">${esc(i.entity_name)} <span class="muted" style="font-weight:500">· ${esc(words(i.property))}</span></h1>
+    <p class="muted" style="margin-top:4px">${esc(i.reason)}</p></div>`;
+  const traceBtn = hasTrace ? `<button class="btn ghost right" data-act="trace" data-v="${esc(etch)}">${icon("trace")}History</button>` : "";
+  let body = "", bar = "";
+  if (i.type === "candidate") {
+    const cur = i.current ? (i.current.details && i.current.details.length ? i.current.details.map(d => ({ value: d.value, detail: d.detail })) : [{ value: i.current.value, detail: "" }]) : [];
+    body = r.mode === "edit" ? `<div class="pad"><h3>Edit, then approve</h3>
+        <label for="e-label">Short name</label><input id="e-label" type="text" value="${esc(i.value)}">
+        <label for="e-text">Wording</label><textarea id="e-text">${esc(i.detail || i.value)}</textarea>
+        <p class="faint small" style="margin-top:8px">Your wording goes in force under your name; the agent's proposal is set aside.</p></div>`
+      : `<div class="pad stack"><div class="vs">
+          <div class="side-card new"><h3>Proposed${i.polarity === "asserted" ? "" : ` · ${esc(i.polarity)}`}</h3>${valueHtml({ value: i.value, detail: i.detail }, "", false)}</div>
+          <div class="side-card"><h3>In force now${i.current ? ` · v${i.current.version}` : ""}</h3>
+            ${cur.length ? cur.slice(0, 6).map(v => valueHtml(v, "", true)).join("") + (cur.length > 6 ? `<div class="faint small" style="margin-top:6px">+ ${cur.length - 6} more</div>` : "")
+              : `<p class="muted">Nothing yet. Approving makes this the first value.</p>`}</div></div>
+        <div><h3>Where it comes from</h3>
+          <p class="small muted" style="margin-top:6px">${i.sources.map(s => `<span class="tag line">${esc(s)}</span>`).join(" ")} ${plural(i.signals, "signal")}</p>
+          ${i.quote && i.quote.excerpt ? `<blockquote style="margin-top:10px">${esc(i.quote.excerpt)}<div class="faint small" style="margin-top:4px;white-space:normal">${esc(i.quote.source)} · ${when(i.quote.occurred_at)}</div></blockquote>` : ""}</div>
+        ${r.mode === "reject" ? `<div><label for="r-note" style="margin-top:0">Why reject? <small>optional, no personal data</small></label><input id="r-note" type="text" placeholder="e.g. outdated, wrong product"></div>` : ""}</div>`;
+    bar = r.mode === "edit" ? `<button class="btn primary" data-act="r-save-edit">Save and approve</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
+      : r.mode === "reject" ? `<button class="btn danger" data-act="r-do" data-v="reject">Confirm reject</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
+      : `<button class="btn primary" data-act="r-do" data-v="approve">Approve <kbd>A</kbd></button>
+         <button class="btn danger" data-act="r-mode" data-v="reject">Reject <kbd>R</kbd></button>
+         <button class="btn" data-act="r-mode" data-v="edit">Edit and approve <kbd>E</kbd></button>${traceBtn}`;
+  } else if (i.type === "conflict") {
+    body = `<div class="pad"><div class="vs">${[[i.a, i.b], [i.b, i.a]].map(([x, other]) => `<div class="side-card"><h3>Value</h3>${valueHtml({ value: x.value, detail: x.text }, "", false)}
+      <button class="btn sm" style="margin-top:10px" data-act="keep" data-etch="${esc(etch)}" data-drop="${esc(other.value)}">Keep this, retire the other</button></div>`).join("")}</div>
+      <p class="faint small" style="margin-top:12px">If both hold under different conditions, leave them and open the belief and edit each wording to say when it applies.</p></div>`;
+    bar = traceBtn.replace(" right", "");
+  } else if (i.type === "contested") {
+    const vals = (i.values || []).filter(v => v.active !== false);
+    body = `<div class="pad stack">${told(i) ? `<p class="wrap">${esc(told(i))}</p>` : ""}
+      <div>${(vals.length ? vals : [{ value: i.value, weight: 1 }]).map(v => `<div class="inforce"><div class="row"><b class="wrap grow">${esc(v.value)}</b>
+        <span class="faint small">${Math.round((v.weight || 0) * 100)}% of the weight</span></div>
+        ${vals.length > 1 ? `<div class="acts"><button class="btn sm" data-act="keep-only" data-etch="${esc(etch)}" data-v="${esc(v.value)}">Keep only this</button></div>` : ""}</div>`).join("")}</div></div>`;
+    bar = traceBtn.replace(" right", "");
+  } else {
+    body = `<div class="pad"><div class="inforce">${(i.details && i.details.length ? i.details.slice(0, 8) : [{ value: i.value, detail: "" }]).map(v => valueHtml(v, "", true)).join("")}</div></div>`;
+    bar = `<button class="btn primary" data-act="confirm" data-v="${esc(i.id)}">Still valid</button>
+      <button class="btn danger" data-act="retire" data-etch="${esc(i.id)}" data-v="">Retire</button>${traceBtn}`;
+  }
+  box.innerHTML = `<div class="card">${head}${body}<div class="actbar">${bar}</div></div>`;
+  if (r.mode === "reject") $("#r-note").focus();
+  if (r.mode === "edit") $("#e-text").focus();
+}
+async function decide(ids, decision, note) {
+  let done = 0;
+  for (const id of ids) {
+    if (ids.length > 5) toast(`${decision === "approve" ? "Approving" : "Rejecting"} ${done + 1} of ${ids.length}…`);
+    await call(`v1/review/${encodeURIComponent(id)}`, { method: "POST", body: { decision, note: note || null } }); done++;
+  }
+  S.r.mode = ""; S.r.checked = new Set();
+  toast(decision === "approve" ? `${plural(done, "value")} approved. In force now.` : `${plural(done, "value")} rejected.`);
+  await reloadReview();
+}
+async function reloadReview() {
+  const items = queueItems(), at = items.findIndex(i => i.id === S.r.sel), next = items[at + 1] || items[at - 1];
+  const before = S.r.sel; await viewReview();
+  if (!S.r.items.some(i => i.id === before) && next && S.r.items.some(i => i.id === next.id)) { S.r.sel = next.id; renderQueue(); }
+}
+async function saveEdit() {
+  const i = S.r.items.find(x => x.id === S.r.sel);
+  const label = $("#e-label").value.trim(), text = $("#e-text").value.trim();
+  if (!label && !text) return toast("Write the wording first.");
+  const spec = S.config.properties.find(p => p.name === i.property);
+  await call(`v1/review/${encodeURIComponent(i.id)}`, { method: "POST", body: { decision: "reject", note: "replaced by an edited wording" } });
+  await call("v1/train", { method: "POST", body: { scope: i.scope, subject: i.entity_name, property: i.property, value: label || null, text,
+    subject_type: i.entity_type || (spec && spec.entity_types[0]) || "topic" } });
+  S.r.mode = ""; toast("Saved under your name. In force now."); await reloadReview();
+}
+
+// ── Add or edit knowledge ────────────────────────────────────────────────
+// One form for any subject and any property of the configuration.
+function openWrite(pre) {
+  S.w = { pane: "one", pre: pre || {} };
+  renderWrite();
+}
+function renderWrite() {
+  const d = $("#drawer"), p = S.w.pre, editing = !!p.old;
+  const scopes = S.cat.scopes.map(x => x.scope).filter(Boolean);
+  const scope = p.scope || S.s.scope || scopes[0] || "";
+  d.hidden = false; $("#scrim").hidden = false;
+  d.innerHTML = `
+    <div class="d-head"><div class="row"><h1>${editing ? "Edit knowledge" : "Add knowledge"}</h1>
+        <button class="btn ghost sm right" data-act="close">Close <kbd>Esc</kbd></button></div>
+      <p class="muted small" style="margin-top:4px">${editing ? "Your wording replaces the earlier one. The earlier one stays in the history."
+        : "Stored as you write it, in force at once, under your name."}</p></div>
+    ${editing ? "" : `<div class="tabs"><button class="${S.w.pane === "one" ? "on" : ""}" data-act="w-pane" data-v="one">One item</button>
+      <button class="${S.w.pane === "text" ? "on" : ""}" data-act="w-pane" data-v="text">From text</button></div>`}
+    ${S.w.pane === "one" ? `<form id="w-form" class="d-form"><div class="d-body">
+        <label for="w-subject" style="margin-top:0">Subject <small>what it is about: a product, a customer, a topic, a task</small></label>
+        <input id="w-subject" type="text" value="${esc(p.subject || "")}" required ${editing ? "readonly" : ""}>
+        <div class="row" style="align-items:flex-start"><div class="grow"><label for="w-prop">Property</label>
+            <input id="w-prop" type="text" list="w-props" value="${esc(p.property || "")}" placeholder="choose or type" required ${editing ? "readonly" : ""}>
+            <datalist id="w-props">${S.config.properties.map(x => `<option value="${esc(x.name)}">${esc(x.kind)}${x.description ? " · " + esc(x.description) : ""}</option>`).join("")}</datalist></div>
+          <div class="grow"><label for="w-type">Subject type</label>
+            <input id="w-type" type="text" list="w-types" value="${esc(p.type || "")}" ${p.type ? 'data-touched="1"' : ""} ${editing ? "readonly" : ""}>
+            <datalist id="w-types">${S.config.entities.map(x => `<option value="${esc(x.type)}">`).join("")}</datalist></div></div>
+        <div id="w-hint" class="faint small" style="margin-top:6px"></div>
+        <label for="w-scope">Scope</label>
+        <input id="w-scope" type="text" list="w-scopes" value="${esc(scope)}" required ${editing ? "readonly" : ""}>
+        <datalist id="w-scopes">${scopes.map(x => `<option value="${esc(x)}">`).join("")}</datalist>
+        <label for="w-text" id="w-text-l">Value</label>
+        <textarea id="w-text" required>${esc(p.text || "")}</textarea>
+        <div id="w-label-box"><label for="w-label">Short name <small>optional, taken from the text when empty</small></label>
+          <input id="w-label" type="text" value="${esc(p.label || "")}"></div>
+      </div><div class="d-foot"><button class="btn primary">Save, in force at once</button><button class="btn ghost" type="button" data-act="close">Cancel</button></div></form>`
+    : `<form id="w-free" class="d-form"><div class="d-body">
+        <p class="muted small">Notes, a guideline, a transcript. etchmem reads it, files what it finds under the right subjects and properties, and merges it with what is known. It appears after the next worker run and needs a language model to be configured.</p>
+        <label for="f-scope">Scope</label><input id="f-scope" type="text" list="w-scopes" value="${esc(scope)}" required>
+        <datalist id="w-scopes">${scopes.map(x => `<option value="${esc(x)}">`).join("")}</datalist>
+        <label for="f-text">Text</label><textarea id="f-text" style="min-height:260px" required></textarea>
+      </div><div class="d-foot"><button class="btn primary">Learn from text</button><button class="btn ghost" type="button" data-act="close">Cancel</button></div></form>`}`;
+  if (S.w.pane === "one") { syncWrite(); $(p.subject ? "#w-text" : "#w-subject").focus(); }
+}
+function syncWrite() {
+  const name = $("#w-prop").value.trim(), spec = S.config.properties.find(x => x.name === name);
+  $("#w-hint").innerHTML = spec ? `${kindTag(spec.kind)} ${esc(spec.description || "")}`
+    : name ? "Not declared in the configuration: stored as an open fact." : "";
+  const wording = !!(spec && spec.detail);
+  $("#w-label-box").hidden = !wording;
+  $("#w-text-l").textContent = wording ? "Wording" : "Value";
+  const type = $("#w-type");
+  if (!type.dataset.touched) type.value = (spec && spec.entity_types[0]) || "";
+}
+async function saveWrite() {
+  const p = S.w.pre, text = $("#w-text").value.trim(), label = $("#w-label").value.trim();
+  const property = $("#w-prop").value.trim(), spec = S.config.properties.find(x => x.name === property);
+  const body = { scope: $("#w-scope").value.trim(), subject: $("#w-subject").value.trim(), property,
+                 subject_type: $("#w-type").value.trim() || "topic" };
+  if (spec && spec.detail) { body.text = text; body.value = label || null; } else body.value = text;
   const out = await call("v1/train", { method: "POST", body });
-  // An edit replaces: the earlier wording leaves force unless it kept its name.
-  const kept = out.etch_id === oldEtch && body.value && body.value.toLowerCase() === old.toLowerCase();
-  if (old && !kept) await call("v1/retire", { method: "POST", body: { etch_id: oldEtch, value: old, note: "edited" } });
-  await refreshShared(); await viewTrain();
-  const agent = S.t.agent;
-  const seen = S.brief.sections.some(s => s.items.some(i => i.etch_id === out.etch_id));
-  toast(seen || !agent ? "Saved. In force now."
-    : `Saved, but ${agent} does not read it: no collection of this agent covers scope "${body.scope}" for this kind.`);
+  // An edit replaces: the earlier value leaves force unless it kept its name.
+  const kept = p.old && out.etch_id === p.oldEtch && (body.value || "").toLowerCase() === p.old.toLowerCase();
+  if (p.old && !kept) await call("v1/retire", { method: "POST", body: { etch_id: p.oldEtch, value: p.old, note: "edited" } });
+  closeDrawer(); toast(out.held ? "Saved. It waits in Review." : "Saved. In force now.");
+  await refreshShared(); await VIEWS[S.tab]();
+}
+async function openBrief(agent) {
+  const d = $("#drawer"); d.hidden = false; $("#scrim").hidden = false;
+  d.innerHTML = `<div class="d-body empty">Loading…</div>`;
+  await guard(async () => {
+    const b = S.brief = await call("v1/brief", { as: agent });
+    d.innerHTML = `<div class="d-head"><div class="row"><h1>Brief of ${esc(agent)}</h1>
+        <button class="btn ghost sm right" data-act="close">Close <kbd>Esc</kbd></button></div>
+      <p class="muted small" style="margin-top:4px">What this agent loads at the start of a task: every approved item of kind ${b.kinds.map(esc).join(", ")} it may read.
+        <span class="mono">${esc(b.version)}</span> · ${plural(b.count, "item")}</p></div>
+      <div class="d-body"><pre class="box" style="max-height:none">${esc(b.text || "(empty)")}</pre></div>
+      <div class="d-foot"><button class="btn primary" data-act="copy" data-v="brief">Copy</button>
+        <button class="btn" data-act="as" data-v="${esc(agent)}">See what it sees</button></div>`;
+  });
 }
 
-// ── Inbox ────────────────────────────────────────────────────────────────
-const INBOX_TYPES = { candidate: "Proposed", contested: "Disputed", conflict: "Contradictions", stale: "Not confirmed lately" };
-async function viewInbox() {
-  const all = await call("v1/inbox", { query: { limit: 500 } });
-  S.inboxCount = all.total; renderTop();
-  const items = all.items.filter(i => !S.i.type || i.type === S.i.type);
-  $("#view").innerHTML = `
-    <h1>Inbox</h1>
-    <p class="lede">What waits for a decision. Agents do not see a proposed value until it is approved; a rejected value stays out, also when it is stated again.</p>
-    <div class="card chips">
-      <button class="chip ${S.i.type ? "" : "on"}" data-act="i-type" data-v="">All ${all.total}</button>
-      ${Object.entries(INBOX_TYPES).map(([t, n]) => `<button class="chip ${S.i.type === t ? "on" : ""}" data-act="i-type" data-v="${t}">${n} ${all.counts[t] || 0}</button>`).join("")}
-    </div>
-    ${items.map(inboxCard).join("") || `<div class="card empty">Nothing waits for you.</div>`}`;
-}
-function inboxCard(i) {
-  const head = `<div class="row"><h3>${esc(i.entity_name)}</h3><span class="muted">${esc(words(i.property))}</span>
-    ${kindTag(i.kind)}<span class="tag">${esc(INBOX_TYPES[i.type])}</span>
-    <span class="right faint small">${esc(i.scope || "")} · ${when(i.created_at)}</span></div>`;
-  if (i.type === "candidate") return `<div class="card">${head}
-    <div class="item"><div class="text wrap">${i.polarity === "asserted" ? "" : `<span class="tag bad">${esc(i.polarity)}</span> `}<b>${esc(i.value)}</b>${i.detail ? `<div>${esc(i.detail)}</div>` : ""}</div>
-      <div class="meta">from ${i.sources.map(esc).join(", ")} · ${i.signals} signal${i.signals === 1 ? "" : "s"} · ${esc(i.reason)}</div></div>
-    ${i.quote && i.quote.excerpt ? `<blockquote>${esc(i.quote.excerpt)}</blockquote>` : ""}
-    ${i.current ? `<p class="muted small">In force now: <b>${esc(i.current.value)}</b></p>` : `<p class="muted small">Nothing is in force for this yet.</p>`}
-    <div class="row" style="margin-top:10px">
-      <button class="btn primary" data-act="review" data-v="approve" data-id="${esc(i.id)}">Approve</button>
-      <button class="btn danger" data-act="review" data-v="reject" data-id="${esc(i.id)}">Reject</button>
-    </div></div>`;
-  if (i.type === "conflict") return `<div class="card">${head}
-    <p class="muted small">${esc(i.reason)}</p>
-    ${[i.a, i.b].map(x => `<div class="item"><div class="text wrap"><b>${esc(x.value)}</b><div>${esc(x.text)}</div></div>
-      <div class="acts"><button class="btn small danger" data-act="retire" data-etch="${esc(i.etch_id)}" data-v="${esc(x.value)}">Retire this one</button></div></div>`).join("")}
-    </div>`;
-  return `<div class="card">${head}
-    <div class="item"><div class="text wrap"><b>${esc(i.value)}</b></div><div class="meta">${esc(i.reason)}</div></div>
-    ${i.narrative ? `<p class="small">${esc(i.narrative)}</p>` : ""}
-    <div class="row" style="margin-top:10px"><button class="btn" data-act="open" data-v="${esc(i.id)}">Open</button></div></div>`;
-}
-
-// ── Agents ───────────────────────────────────────────────────────────────
+// ── Setup: agents, configuration, activity ───────────────────────────────
 async function viewAgents() {
-  const c = S.config, cat = await call("v1/catalogue");
-  const totals = Object.fromEntries(cat.collections.map(x => [x.name, x]));
+  const c = S.config, totals = Object.fromEntries(S.cat.collections.map(x => [x.name, x]));
   const mcp = new URL("v1/mcp", window.location.href).toString();
-  $("#view").innerHTML = `
-    <h1>Agents</h1>
-    <p class="lede">Who may read and write what. This is defined in <span class="mono">agents.yaml</span> and <span class="mono">collections.yaml</span> in the configuration, not here; keys are environment variables on the server.</p>
-    <div class="card scroll"><table>
-      <tr><th>Agent</th><th>Reads</th><th>Writes to</th><th>Key</th><th></th></tr>
-      ${c.agents.map(a => `<tr>
-        <td><b>${esc(a.name)}</b><div class="muted small">${esc(a.description)}</div></td>
-        <td>${a.reads.map(r => `<span class="tag">${esc(r)}</span>`).join(" ") || `<span class="faint">nothing</span>`}</td>
+  $("#view").innerHTML = `<div class="stack">
+    <div><h1>Agents</h1><p class="lede">Who may read and write what. Defined in <span class="mono">agents.yaml</span> and <span class="mono">collections.yaml</span> in the configuration, not here; keys are environment variables on the server.</p></div>
+    <div class="card scroll"><table><tr><th>Agent</th><th>Reads</th><th>Writes to</th><th>Key</th><th></th></tr>
+      ${c.agents.map(a => `<tr><td><b>${esc(a.name)}</b><div class="muted small">${esc(a.description)}</div></td>
+        <td>${a.reads.map(r => `<span class="tag line">${esc(r)}</span>`).join(" ") || `<span class="faint">nothing</span>`}</td>
         <td>${a.writes ? `${esc(a.writes.scope)} <span class="faint small">as ${esc(a.writes.source)}</span>` : `<span class="faint">read-only</span>`}</td>
         <td>${a.unknown ? `<span class="tag bad">key set, agent not declared</span>` : a.has_key ? `<span class="tag ok">set</span>` : `<span class="tag warn">not set</span>`}</td>
-        <td class="row">${a.unknown ? "" : `<button class="btn small" data-act="k-as" data-v="${esc(a.name)}">Preview</button>
-          <button class="btn small" data-act="go-train" data-v="${esc(a.name)}">Train</button>`}</td></tr>`).join("")
-        || `<tr><td colspan="5" class="empty">No agent is declared. Without agents.yaml only the admin key works.</td></tr>`}
-    </table></div>
-    <h2 style="margin-top:22px">Collections</h2>
-    <div class="card scroll"><table>
-      <tr><th>Collection</th><th>Scopes</th><th>Kinds</th><th>Properties</th><th>Beliefs</th></tr>
+        <td><div class="row" style="flex-wrap:nowrap">${a.unknown ? "" : `<button class="btn sm" data-act="as" data-v="${esc(a.name)}">See what it sees</button>
+          <button class="btn sm" data-act="brief" data-v="${esc(a.name)}">Brief</button>`}</div></td></tr>`).join("")
+        || `<tr><td colspan="5" class="empty">No agent is declared. Without agents.yaml only the admin key works.</td></tr>`}</table></div>
+    <h2>Collections</h2>
+    <div class="card scroll"><table><tr><th>Collection</th><th>Scopes</th><th>Kinds</th><th>Properties</th><th>Beliefs</th></tr>
       <tr><td><b>all</b><div class="muted small">Everything in memory.</div></td><td>any</td><td>any</td><td>any</td><td>${(totals.all || {}).total ?? ""}</td></tr>
       ${c.collections.map(x => `<tr><td><b>${esc(x.name)}</b><div class="muted small">${esc(x.description)}</div></td>
         <td>${x.scopes.map(esc).join(", ") || "any"}</td><td>${x.kinds.map(kindTag).join(" ") || "any"}</td>
-        <td>${x.properties.map(esc).join(", ") || "any"}</td><td>${(totals[x.name] || {}).total ?? ""}</td></tr>`).join("")}
-    </table></div>
-    <h2 style="margin-top:22px">Connecting an agent</h2>
-    <div class="card">
-      <p>MCP (streamable HTTP), six tools: <span class="mono">brief, recall, know, associate, remember, record</span>.</p>
-      <pre style="margin-top:10px">${esc(`URL            ${mcp}\nAuthorization  Bearer <the agent's key>`)}</pre>
-      <p class="muted small" style="margin-top:10px">Create a key with <span class="mono">python -m app.cli keygen &lt;agent&gt;</span> and set it as <span class="mono">ETCHMEM_AGENT__&lt;NAME&gt;__KEY</span> on the server.</p>
-    </div>
-    <h2 style="margin-top:22px">People</h2>
-    <div class="card">${c.operators.map(o => `<span class="tag">${esc(o)}</span>`).join(" ") ||
+        <td class="wrap">${x.properties.map(esc).join(", ") || "any"}</td><td>${(totals[x.name] || {}).total ?? ""}</td></tr>`).join("")}</table></div>
+    <h2>Connecting an agent</h2>
+    <div class="card pad"><p>MCP (streamable HTTP), six tools: <span class="mono">brief, recall, know, associate, remember, record</span>.</p>
+      <pre class="box" style="margin-top:10px">${esc(`URL            ${mcp}\nAuthorization  Bearer <the agent's key>`)}</pre>
+      <p class="muted small" style="margin-top:10px">Create a key with <span class="mono">python -m app.cli keygen &lt;agent&gt;</span> and set it as <span class="mono">ETCHMEM_AGENT__&lt;NAME&gt;__KEY</span> on the server.</p></div>
+    <h2>People</h2>
+    <div class="card pad">${c.operators.map(o => `<span class="tag line">${esc(o)}</span>`).join(" ") ||
       `<span class="muted">No UI token is set (<span class="mono">ETCHMEM_UI_TOKEN__&lt;NAME&gt;</span>); the admin key is used.</span>`}
-      ${c.auth ? "" : `<div class="note warn" style="margin:12px 0 0">No key of any kind is set: this server is open to everyone who can reach it.</div>`}</div>`;
+      ${c.auth ? "" : `<div class="note warn" style="margin-top:12px">No key of any kind is set: this server is open to everyone who can reach it.</div>`}</div></div>`;
 }
-
-// ── Configuration ────────────────────────────────────────────────────────
 async function viewConfig() {
-  const c = S.config = await call("v1/config"); renderTop();
+  const c = S.config = await call("v1/config"); renderNav();
   const src = c.mode === "git" ? `Git repository ${esc(c.repo.url)} @ ${esc(c.repo.ref)}${c.repo.path ? " / " + esc(c.repo.path) : ""}`
-    : c.mode === "folder" ? `Folder ${esc(c.dir)}` : "No configuration folder: only the ext folder is read (as before 0.6)";
-  $("#view").innerHTML = `
-    <h1>Configuration</h1>
-    <p class="lede">Vocabulary, collections and agents are read from outside etchmem and take effect without a restart. Change them in the folder or the repository; this page only shows what is in force.</p>
+    : c.mode === "folder" ? `Folder ${esc(c.dir)}` : "No configuration folder: only the ext folder is read";
+  $("#view").innerHTML = `<div class="stack">
+    <div><h1>Configuration</h1><p class="lede">Vocabulary, collections and agents are read from outside etchmem and take effect without a restart. Change them in the folder or the repository; this page shows what is in force.</p></div>
     ${c.error.length ? `<div class="note bad"><b>The newest change was refused; the last good configuration stays in force.</b><ul style="margin:6px 0 0 18px">${c.error.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
     ${c.warnings.length ? `<div class="note warn"><ul style="margin-left:18px">${c.warnings.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
     ${c.repo && c.repo.error ? `<div class="note bad">Repository: ${esc(c.repo.error)}</div>` : ""}
-    <div class="card row">
-      <div><h2>In force</h2><div class="mono">${esc(c.version)}</div></div>
-      <div class="grow"><h2>Source</h2><div class="wrap">${src}</div></div>
-      <div><h2>Loaded</h2><div>${when(c.loaded_at)}</div>${c.repo && c.repo.synced_at ? `<div class="muted small">pulled ${when(c.repo.synced_at)}, every ${c.repo.every_seconds}s</div>` : ""}</div>
-      <button class="btn" data-act="reload">Reload now</button>
-    </div>
-    <h2 style="margin-top:22px">Properties</h2>
-    <div class="card scroll"><table>
-      <tr><th>Property</th><th>Kind</th><th>New values</th><th>Domain</th><th>Description</th></tr>
+    <div class="card pad row" style="gap:28px;align-items:flex-start">
+      <div><h3>In force</h3><div class="mono" style="margin-top:4px">${esc(c.version)}</div></div>
+      <div class="grow"><h3>Source</h3><div class="wrap" style="margin-top:4px">${src}</div></div>
+      <div><h3>Loaded</h3><div style="margin-top:4px">${when(c.loaded_at)}</div>${c.repo && c.repo.synced_at ? `<div class="muted small">pulled ${when(c.repo.synced_at)}, every ${c.repo.every_seconds}s</div>` : ""}</div>
+      <button class="btn" data-act="reload">Reload now</button></div>
+    <h2>Properties</h2>
+    <div class="card scroll"><table><tr><th>Property</th><th>Kind</th><th>New values</th><th>Domain</th><th>Description</th></tr>
       ${c.properties.map(p => `<tr><td class="mono">${esc(p.name)}</td><td>${kindTag(p.kind)}</td>
         <td>${p.review === "required" ? `<span class="tag warn">need approval</span>`
-          : (p.auto_min_sources > 1 || p.auto_min_signals > 1) ? `<span class="tag">used after ${[p.auto_min_sources > 1 ? p.auto_min_sources + " sources" : "", p.auto_min_signals > 1 ? p.auto_min_signals + " signals" : ""].filter(Boolean).join(" and ")}</span>` : `<span class="tag ok">used at once</span>`}</td>
+          : (p.auto_min_sources > 1 || p.auto_min_signals > 1) ? `<span class="tag line">after ${[p.auto_min_sources > 1 ? p.auto_min_sources + " sources" : "", p.auto_min_signals > 1 ? p.auto_min_signals + " signals" : ""].filter(Boolean).join(" and ")}</span>` : `<span class="tag ok">used at once</span>`}</td>
         <td>${esc(p.domain)}</td><td class="muted wrap">${esc(p.description)}</td></tr>`).join("")
-        || `<tr><td colspan="5" class="empty">No property is declared; everything is an open-vocabulary fact.</td></tr>`}
-    </table></div>
-    <h2 style="margin-top:22px">Sources</h2>
-    <div class="card scroll"><table>
-      <tr><th>Source</th><th>Trust</th><th>May approve</th></tr>
+        || `<tr><td colspan="5" class="empty">No property is declared; everything is an open-vocabulary fact.</td></tr>`}</table></div>
+    <h2>Sources</h2>
+    <div class="card scroll"><table><tr><th>Source</th><th>Trust</th><th>May approve</th></tr>
       ${c.sources.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.trust ?? ""}</td><td>${s.approves ? "yes" : ""}</td></tr>`).join("")}
-      <tr><td class="mono">maintainer:*</td><td></td><td>yes <span class="muted small">— what people write under Train</span></td></tr>
-    </table></div>`;
+      <tr><td class="mono">maintainer:*</td><td></td><td>yes <span class="muted small">(what people write in this console)</span></td></tr></table></div></div>`;
 }
-
-// ── Activity ─────────────────────────────────────────────────────────────
+const ACT = { train: "wrote", "train.text": "pasted text", "review.approve": "approved", "review.reject": "rejected", retire: "retired",
+              confirm: "confirmed", report: "downloaded a report", "config.loaded": "configuration loaded", "config.refused": "configuration refused" };
 async function viewActivity() {
-  const a = await call("v1/activity", { query: { limit: 300 } });
-  $("#view").innerHTML = `
-    <h1>Activity</h1>
-    <p class="lede">Who trained, approved, rejected or retired what, and which configuration loaded.</p>
-    <div class="card scroll"><table>
-      <tr><th>When</th><th>Who</th><th>What</th><th>On</th></tr>
-      ${a.activity.map(x => `<tr><td class="small" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.actor)}</td>
-        <td><span class="tag ${x.action.endsWith("refused") || x.action.endsWith("reject") ? "bad" : ""}">${esc(x.action)}</span></td>
-        <td class="mono wrap">${esc(x.target)}${x.detail && x.detail.problems ? `<div class="small" style="color:var(--bad)">${x.detail.problems.map(esc).join("<br>")}</div>` : ""}</td></tr>`).join("")
-        || `<tr><td colspan="4" class="empty">Nothing yet.</td></tr>`}
-    </table></div>`;
+  const a = await call("v1/activity", { query: { limit: 400 } });
+  $("#view").innerHTML = `<div class="stack">
+    <div><h1>Activity</h1><p class="lede">Who wrote, approved, rejected or retired what, which reports were downloaded, and which configuration loaded.</p></div>
+    <div class="card scroll"><table><tr><th>When</th><th>Who</th><th>What</th><th>On</th></tr>
+      ${a.activity.map(x => { const etch = x.target.includes("::"); return `<tr><td class="small" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.actor)}</td>
+        <td><span class="tag ${/refused|reject|retire/.test(x.action) ? "bad" : /approve|train|confirm/.test(x.action) ? "ok" : ""}">${esc(ACT[x.action] || x.action)}</span></td>
+        <td class="mono wrap">${etch ? `<a data-act="trace" data-v="${esc(x.target)}">${esc(x.target)}</a>` : esc(x.target)}${
+          x.detail && x.detail.problems ? `<div class="small" style="color:var(--bad)">${x.detail.problems.map(esc).join("<br>")}</div>` : ""}</td></tr>`; }).join("")
+        || `<tr><td colspan="4" class="empty">Nothing yet.</td></tr>`}</table></div></div>`;
 }
 
-const VIEWS = { knowledge: viewKnowledge, train: viewTrain, inbox: viewInbox,
+const VIEWS = { search: viewSearch, review: viewReview,
                 agents: viewAgents, config: viewConfig, activity: viewActivity };
 
 // ── events ───────────────────────────────────────────────────────────────
+async function retire(etch, value) {
+  if (!window.confirm(value ? `Take “${value}” out of force? Agents stop seeing it. Its history is kept.`
+                            : "Take every value of this belief out of force? Its history is kept.")) return;
+  await call("v1/retire", { method: "POST", body: { etch_id: etch, value: value || null } });
+  toast("Retired."); closeDrawer(); await refreshShared(); await VIEWS[S.tab]();
+}
 const ACTIONS = {
   signout: () => signOut(""),
   close: closeDrawer,
-  open: el => openEtch(el.dataset.v),
-  "k-col": el => { S.k.collection = el.dataset.v; S.k.kind = ""; guard(viewKnowledge); },
-  "k-kind": el => { S.k.kind = el.dataset.v; guard(viewKnowledge); },
-  "k-as": el => { S.k.as = el.dataset.v; S.k.collection = "all"; S.k.scope = ""; show("knowledge"); },
-  "go-train": el => { S.t.agent = el.dataset.v; show("train"); },
-  "i-type": el => { S.i.type = el.dataset.v; guard(viewInbox); },
-  "t-edit": el => editInstruction(el.dataset.s, Number(el.dataset.n)),
-  "t-reset": resetTrainForm,
-  "copy-brief": () => navigator.clipboard.writeText(S.brief.text || "").then(() => toast("Copied."), () => toast("Copy is not available here.")),
+  peek: el => openPeek(el.dataset.v),
+  trace: el => openPeek(el.dataset.v, "timeline"),
+  "tr-tab": el => { S.peekTab = el.dataset.v; renderPeek(); },
+  report: el => guard(async () => { const m = el.closest("details"); if (m) m.open = false; await report(el.dataset.v, el.dataset.format); }),
+  copy: el => navigator.clipboard.writeText(el.dataset.v === "brief" ? (S.brief.text || "") : el.dataset.v).then(() => toast("Copied."), () => toast("Copy is not available here.")),
+  "s-kind": el => { S.s.kind = el.dataset.v; guard(runSearch); },
+  "s-drop": el => { S.s[el.dataset.v] = ""; guard(runSearch); },
+  "s-pick": el => pickSuggestion(el.dataset.f, el.dataset.v),
+  "s-clear": () => { Object.assign(S.s, { collection: "", kind: "", scope: "", entity_type: "", property: "", status: "", origin: "", as: "" }); guard(runSearch); },
+  "s-more": () => { S.s.limit += 20; guard(() => runSearch(true)); },
+  as: el => { S.s.as = el.dataset.v; closeDrawer(); go("search"); },
+  brief: el => openBrief(el.dataset.v),
+  col: el => { useCol(S.s.collection === el.dataset.v && S.tab === "search" && $("#drawer").hidden ? "" : el.dataset.v); closeDrawer(); go("search"); },
+  cols: openCollections,
+  "w-new": () => openWrite({ scope: S.s.scope }),
+  "w-pane": el => { S.w.pane = el.dataset.v; renderWrite(); },
+  "w-edit": el => { const e = S.peek, v = activeValues(e).find(x => x.value === el.dataset.v) || { value: el.dataset.v, detail: "" };
+    openWrite({ subject: e.entity_name, type: e.entity_type || "topic", property: e.property, scope: e.scope, label: v.value, text: v.detail || v.value, old: v.value, oldEtch: e.id }); },
+  "w-more": () => { const e = S.peek; openWrite({ subject: e.entity_name, type: e.entity_type || "topic", property: e.property, scope: e.scope }); },
+  "r-type": el => { S.r.type = el.dataset.v; S.r.sel = null; guard(viewReview); },
+  "r-sel": el => { S.r.sel = el.dataset.v; S.r.mode = ""; renderQueue(); },
+  "r-mode": el => { S.r.mode = el.dataset.v; renderDetail(); },
+  "r-do": el => guard(() => decide([S.r.sel], el.dataset.v, el.dataset.v === "reject" && $("#r-note") ? $("#r-note").value.trim() : "")),
+  "r-save-edit": () => guard(saveEdit),
+  "r-bulk": el => guard(async () => {
+    const ids = [...S.r.checked];
+    if (!window.confirm(`${el.dataset.v === "approve" ? "Approve" : "Reject"} ${plural(ids.length, "proposed value")}?`)) return;
+    await decide(ids, el.dataset.v, "");
+  }),
+  "r-uncheck": () => { S.r.checked = new Set(); renderQueue(); },
+  "r-all": () => { S.r.checked = new Set(queueItems().filter(i => i.type === "candidate").map(i => i.id)); renderQueue(); },
+  "r-more": () => { S.r.cap += 100; renderQueue(); },
+  keep: el => guard(async () => {
+    if (!window.confirm(`Retire “${el.dataset.drop}” and keep the other value?`)) return;
+    await call("v1/retire", { method: "POST", body: { etch_id: el.dataset.etch, value: el.dataset.drop, note: "contradiction resolved" } });
+    toast("Resolved."); await reloadReview();
+  }),
+  "keep-only": el => guard(async () => {
+    const i = S.r.items.find(x => x.id === S.r.sel), drop = (i.values || []).filter(v => v.active !== false && v.value !== el.dataset.v);
+    if (!window.confirm(`Keep only “${el.dataset.v}” and retire ${plural(drop.length, "other value")}?`)) return;
+    for (const v of drop) await call("v1/retire", { method: "POST", body: { etch_id: el.dataset.etch, value: v.value, note: "dispute resolved" } });
+    toast("Resolved."); await reloadReview();
+  }),
+  confirm: el => guard(async () => { await call("v1/confirm", { method: "POST", body: { etch_id: el.dataset.v } }); toast("Confirmed as still valid."); await reloadReview(); }),
+  retire: el => guard(() => retire(el.dataset.etch, el.dataset.v)),
   reload: () => guard(async () => { await call("v1/config/reload", { method: "POST" }); await viewConfig(); toast("Configuration re-read."); }),
-  review: el => guard(async () => {
-    const note = el.dataset.v === "reject" ? window.prompt("Why? (optional, no personal data)") : "";
-    if (note === null) return;
-    const out = await call(`v1/review/${encodeURIComponent(el.dataset.id)}`, { method: "POST", body: { decision: el.dataset.v, note: note || null } });
-    toast(el.dataset.v === "approve" ? (out.refold === "done" ? "Approved. In force now." : "Approved. It joins on the next worker run.") : "Rejected. It stays out.");
-    await viewInbox();
-  }),
-  retire: el => guard(async () => {
-    if (!window.confirm(`Take "${el.dataset.v}" out of force? Agents stop seeing it. Its history is kept.`)) return;
-    await call("v1/retire", { method: "POST", body: { etch_id: el.dataset.etch, value: el.dataset.v } });
-    toast("Retired."); closeDrawer(); await refreshShared(); await VIEWS[S.tab]();
-  }),
 };
 document.addEventListener("click", e => {
+  const group = e.target.closest("[data-group]");
+  if (group) { for (const id of S.r.groups[group.dataset.group] || []) group.checked ? S.r.checked.add(id) : S.r.checked.delete(id); renderQueue(); return; }
+  const check = e.target.closest("[data-check]");
+  if (check) { check.checked ? S.r.checked.add(check.dataset.check) : S.r.checked.delete(check.dataset.check); renderQueue(); return; }
   const tab = e.target.closest("[data-tab]");
-  if (tab) return show(tab.dataset.tab);
+  if (tab) return go(tab.dataset.tab);
   const el = e.target.closest("[data-act]");
   if (el && ACTIONS[el.dataset.act]) { e.preventDefault(); ACTIONS[el.dataset.act](el); }
+  const menu = $("details.menu[open]"); if (menu && !menu.contains(e.target)) menu.open = false;
 });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") closeDrawer();
-  if (e.key === "Enter" && e.target.matches(".belief")) openEtch(e.target.dataset.v);
+  const typing = e.target.matches("input, textarea, select");
+  if (e.key === "Escape") { if (!$("#drawer").hidden) return closeDrawer(); if (typing) e.target.blur(); if (S.tab === "review" && S.r.mode) { S.r.mode = ""; renderDetail(); } return; }
+  if (e.key === "Enter" && e.target.matches(".b, .qi[tabindex]")) return e.target.click();
+  if (e.key === "Tab" && !e.shiftKey && e.target.id === "s-q") {
+    const first = suggestions(S.s.q)[0];
+    if (first) { e.preventDefault(); return pickSuggestion(first.k, first.v); }
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey || !S.me) return;
+  if (e.key === "/") { e.preventDefault(); if (S.tab !== "search") go("search"); else { $("#s-q").focus(); $("#s-q").select(); } return; }
+  if (S.tab !== "review" || !$("#drawer").hidden) return;
+  const items = queueItems(), at = items.findIndex(i => i.id === S.r.sel), cur = items[at], k = e.key.toLowerCase();
+  if ((k === "j" || e.key === "ArrowDown") && items[at + 1]) { e.preventDefault(); S.r.sel = items[at + 1].id; S.r.mode = ""; renderQueue(); }
+  else if ((k === "k" || e.key === "ArrowUp") && items[at - 1]) { e.preventDefault(); S.r.sel = items[at - 1].id; S.r.mode = ""; renderQueue(); }
+  else if (cur && cur.type === "candidate" && !S.r.mode) {
+    if (k === "a") guard(() => decide([cur.id], "approve", ""));
+    if (k === "r") { e.preventDefault(); S.r.mode = "reject"; renderDetail(); }
+    if (k === "e") { e.preventDefault(); S.r.mode = "edit"; renderDetail(); }
+  }
 });
 document.addEventListener("change", e => {
-  const c = e.target.dataset.change;
-  if (c === "k-as") { S.k.as = e.target.value; S.k.collection = "all"; S.k.scope = ""; guard(viewKnowledge); }
-  if (c === "k-scope") { S.k.scope = e.target.value; guard(viewKnowledge); }
-  if (c === "t-agent") { S.t.agent = e.target.value; guard(viewTrain); }
-  if (c === "t-exp") { S.t.experience = e.target.checked; guard(viewTrain); }
+  const f = e.target.dataset.f; if (!f) return;
+  if (f === "r-src") { S.r.src = e.target.value; S.r.sel = null; return guard(viewReview); }
+  if (f === "collection") {
+    if (e.target.value && !S.cat.collections.some(c => c.name === e.target.value)) return toast("No collection with that name.");
+    useCol(e.target.value);
+  } else S.s[f] = e.target.value;
+  guard(runSearch);
 });
-let typing;
+let typingTimer;
 document.addEventListener("input", e => {
-  if (e.target.dataset.input !== "k-q") return;
-  S.k.q = e.target.value; clearTimeout(typing);
-  typing = setTimeout(async () => {
-    await guard(viewKnowledge);
-    const box = $('[data-input="k-q"]'); if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
-  }, 250);
+  const id = e.target.id;
+  if (id === "s-q") { S.s.q = e.target.value; renderSuggestions(); clearTimeout(typingTimer); typingTimer = setTimeout(() => guard(runSearch), 220); }
+  if (id === "r-q") { S.r.q = e.target.value; renderQueue(); }
+  if (id === "w-prop") syncWrite();
+  if (id === "c-q") renderCollections(e.target.value);
+  if (id === "w-type") e.target.dataset.touched = "1";
 });
 document.addEventListener("submit", e => {
   const id = e.target.id;
-  if (!["t-form", "t-free", "t-test"].includes(id)) return;
+  if (id !== "w-form" && id !== "w-free") return;
   e.preventDefault();
-  if (id === "t-form") guard(saveInstruction);
-  if (id === "t-free") guard(async () => {
+  if (id === "w-form") guard(saveWrite);
+  else guard(async () => {
     await call("v1/train", { method: "POST", body: { mode: "text", scope: $("#f-scope").value.trim(), text: $("#f-text").value.trim() } });
-    $("#f-text").value = ""; toast("Accepted. It is read on the next worker run.");
+    closeDrawer(); toast("Accepted. It is read on the next worker run.");
   });
-  if (id === "t-test") guard(async () => {
-    const r = await call("v1/recall", { method: "POST", as: S.t.agent, body: { query: $("#q-text").value, top_k: 6, include_signals: false, quotes: "ref" } });
-    $("#q-out").innerHTML = r.results.map(h => `<div class="item"><div class="text wrap"><b>${esc(h.entity_name)}</b> · ${esc(words(h.property))}: ${esc(h.value)}</div>
-      <div class="meta">${kindTag(h.kind)} score ${h.score.toFixed(2)}</div></div>`).join("") || `<p class="muted small" style="margin-top:10px">The agent finds nothing for this.</p>`;
-  });
-});
-
-window.addEventListener("hashchange", () => {
-  const tab = location.hash.slice(1);
-  if (S.me && tab !== S.tab) show(tab);
 });
 
 start();

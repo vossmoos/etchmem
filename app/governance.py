@@ -437,6 +437,209 @@ class Governance:
                 break
         return {"since": since, "count": len(out), "changes": out}
 
+    # ── search ──────────────────────────────────────────────────────────────
+
+    def search(self, q: str = "", *, access=None, scope=None, kinds=None, properties=None,
+               entity_types=None, status: str | None = None, origin: str | None = None,
+               limit: int = 20, offset: int = 0) -> dict:
+        """What is known about a topic, grouped by subject.
+
+        Finds by words (subject, property, value, wording) and by meaning, in
+        that order; without `q` it lists everything the filters allow, newest
+        first. `facets` count the whole match, so filters can show numbers."""
+        from app.service import _etch_out, _scopes
+        registry = load_extensions()
+        rows = self._visible(access, _scopes(scope), properties=properties or None,
+                             entity_types=entity_types or None, status=status or None)
+        kinds = set(kinds or ())
+        if kinds:
+            rows = [(e, t) for e, t in rows if registry.kind_of(e.property) in kinds]
+        if origin:
+            rows = [(e, t) for e, t in rows if _origin(
+                (e.source or "").split(", ") if e.source else ()).startswith(origin)]
+        q = (q or "").strip()
+        rank: dict[str, tuple[int, float]] = {}        # etch id → (tier, score); lower tier first
+        if q:
+            terms = [t for t in re.findall(r"\w+", q.lower()) if t]
+            for e, _ in rows:
+                name = e.entity_name.lower()
+                hay = " ".join([name, e.property.replace("_", " "), e.current_value or "",
+                                e.narrative or "",
+                                *[f"{d.get('value', '')} {d.get('detail', '')}"
+                                  for d in (e.details or [])]]).lower()
+                if terms and all(t in hay for t in terms):
+                    rank[e.id] = (0 if all(t in name for t in terms) else 1, 1.0)
+            try:
+                narrowed = access.narrow(_scopes(scope)) if access is not None else _scopes(scope)
+                hits = self.stores.right.search_etches(self.embedder.embed_one(q), top_k=200,
+                                                       scope=narrowed)
+            except Exception:
+                log.exception("meaning search failed; words only")
+                hits = []
+            best = max((h.similarity for h in hits), default=0.0)
+            related = 0
+            for h in hits:                                   # closest first
+                # Meaning-only hits well below the best one are noise, not answers.
+                if (h.id not in rank and related < 12 and best > 0
+                        and h.similarity >= max(0.3, best * 0.8)):
+                    rank[h.id] = (2, float(h.similarity))
+                    related += 1
+            rows = [(e, t) for e, t in rows if e.id in rank]
+            rows.sort(key=lambda r: (rank[r[0].id][0], -rank[r[0].id][1], -r[0].updated_at))
+
+        facets = {"kind": {}, "scope": {}, "property": {}, "entity_type": {}, "status": {}}
+        subjects: dict[tuple[str, str], dict] = {}
+        for e, etype in rows:
+            kind = registry.kind_of(e.property)
+            for name, value in (("kind", kind), ("scope", e.scope or ""), ("property", e.property),
+                                ("entity_type", etype or ""), ("status", e.status)):
+                facets[name][value] = facets[name].get(value, 0) + 1
+            s = subjects.setdefault((e.scope or "", e.entity_id), {
+                "entity_id": e.entity_id, "entity_name": e.entity_name, "entity_type": etype,
+                "scope": e.scope, "beliefs": []})
+            tier, score = rank.get(e.id, (1, 0.0))
+            b = _etch_out(e).model_dump(exclude={"claim_ids", "source_ids"})
+            b.update(kind=kind, origin=_origin((e.source or "").split(", ") if e.source else ()),
+                     match=("" if not q else "meaning" if tier == 2 else "words"),
+                     score=round(score, 3))
+            s["beliefs"].append(b)
+        ordered = list(subjects.values())
+        limit, offset = max(1, min(int(limit), 200)), max(0, int(offset))
+        return {"query": q, "total": len(rows), "subjects_total": len(ordered),
+                "subjects": ordered[offset:offset + limit], "limit": limit, "offset": offset,
+                "facets": facets, "truncated": len(rows) >= _SCAN}
+
+    # ── trace ───────────────────────────────────────────────────────────────
+
+    def trace(self, etch_id: str, *, by: str = "") -> dict | None:
+        """The whole story of one belief, as one record: what is in force, every
+        statement made about it (also held and rejected ones), the signals behind
+        them, each decision a person or the policy took, and every version.
+
+        `digest` is a SHA-256 over the record's content, so a copy can be
+        checked against the system later. None = no such belief."""
+        from app import __version__
+        from app.configstream import stream
+        from app.service import _claim_out, _etch_out
+        left, right = self.stores.left, self.stores.right
+        e = right.get_etch(etch_id)
+        if e is None:
+            return None
+        registry = load_extensions()
+        ent = right.get_entity(e.entity_id)
+        policy = registry.review_policy(e.property)
+        reviews = right.reviews_for_pair(e.entity_id, e.property)
+        in_force = set(e.claim_ids)
+        claims = []
+        for c in sorted(left.claims_for_pair(e.entity_id, e.property), key=lambda c: c.created_at):
+            r = reviews.get(c.id) or {}
+            claims.append({**_claim_out(c).model_dump(),
+                           "in_force": c.id in in_force,
+                           "review": {"state": r.get("state") or ("approved" if c.id in in_force
+                                                                 else "not_reviewed"),
+                                      "decided_by": r.get("decided_by"),
+                                      "decided_at": r.get("decided_at"), "note": r.get("note")}})
+        hidden = settings.claims_anonymization
+        sig_ids = sorted({sid for c in claims for sid in c["evidence_signal_ids"]}
+                         | set(e.source_ids))
+        signals = [{"id": s.id, "source": s.source, "scope": s.scope,
+                    "source_record_id": s.source_record_id,
+                    "actor": {} if hidden else dict(s.actor or {}),
+                    "content": None if hidden else s.content,
+                    "capture": (s.metadata or {}).get("capture"),
+                    "context": s.context_id,
+                    "received_at": s.created_at, "occurred_at": s.event_at}
+                   for s in left.signals_by_ids(sig_ids)]
+        signals.sort(key=lambda s: s["received_at"])
+        versions = right.versions(etch_id)
+        actions = [a for a in right.list_activity(limit=1000, target=etch_id)[0]
+                   if a["action"] != "report"]        # reading the record does not change it
+
+        # A claim keeps only its latest decision; the activity log has every one.
+        by_id = {c["id"]: c for c in claims}
+        logged = {((a["detail"] or {}).get("claim_id"),
+                   R_APPROVED if a["action"] == "review.approve" else R_REJECTED)
+                  for a in actions if a["action"].startswith("review.")}
+        timeline: list[dict] = []
+        for s in signals:
+            timeline.append({"at": s["received_at"], "type": "signal", "ref": s["id"],
+                             "actor": s["source"], "title": "Signal received",
+                             "text": (None if s["content"] is None else
+                                      excerpt(s["content"], [e.current_value, e.entity_name], 280))})
+        for c in claims:
+            timeline.append({"at": c["created_at"], "type": "claim", "ref": c["id"],
+                             "actor": ", ".join(c["sources"]),
+                             "title": ("Stated" if c["polarity"] == "asserted"
+                                       else f"Stated ({c['polarity']})"),
+                             "text": c["value"]})
+            r = c["review"]
+            if r["decided_at"] and (c["id"], r["state"]) not in logged:
+                # Decided by the rule or by training: there is no review entry for it.
+                timeline.append({"at": r["decided_at"], "type": "decision", "ref": c["id"],
+                                 "actor": r["decided_by"] or "policy",
+                                 "title": "Approved" if r["state"] == R_APPROVED else "Rejected",
+                                 "text": c["value"], "note": r["note"]})
+        before = None
+        for v in versions:
+            timeline.append({"at": v["created_at"], "type": "version", "ref": f"v{v['version']}",
+                             "actor": "etchmem",
+                             "title": (f"Version {v['version']}: "
+                                       + ("first recorded" if before is None else
+                                          "value changed" if before != v["current_value"]
+                                          else "evidence updated")),
+                             "text": v["current_value"], "previous": before,
+                             "status": v["status"], "note": v["narrative"]})
+            before = v["current_value"]
+        for a in actions:
+            if a["action"].startswith("review."):
+                c = by_id.get((a["detail"] or {}).get("claim_id")) or {}
+                r = c.get("review") or {}
+                state = R_APPROVED if a["action"] == "review.approve" else R_REJECTED
+                last = r.get("state") == state and r.get("decided_by") == a["actor"]
+                timeline.append({"at": a["at"], "type": "decision", "ref": c.get("id") or a["id"],
+                                 "actor": a["actor"],
+                                 "title": "Approved" if state == R_APPROVED else "Rejected",
+                                 "text": c.get("value"), "note": r.get("note") if last else None})
+                continue
+            timeline.append({"at": a["at"], "type": "action", "ref": a["id"], "actor": a["actor"],
+                             "title": {"train": "Written by a maintainer", "retire": "Retired",
+                                       "confirm": "Confirmed as still valid"}.get(
+                                           a["action"], a["action"]),
+                             "text": None, "note": (a["detail"] or {}).get("note")})
+        timeline.sort(key=lambda x: (x["at"] or 0.0))
+
+        record = {
+            "record": "etchmem.trace/1",
+            "belief": {**_etch_out(e).model_dump(), "entity_id": e.entity_id,
+                       "entity_type": ent.type if ent else None,
+                       "kind": registry.kind_of(e.property)},
+            "policy": {"review": policy.mode, "min_sources": policy.min_sources,
+                       "min_signals": policy.min_signals,
+                       "stale_after_days": registry.stale_after(e.property)},
+            "claims": claims, "signals": signals, "signals_omitted": hidden,
+            "versions": versions, "actions": actions, "timeline": timeline,
+            "counts": {"claims": len(claims), "signals": len(signals),
+                       "versions": len(versions),
+                       "sources": len({s for c in claims for s in c["sources"]}),
+                       "decisions": sum(1 for t in timeline if t["type"] == "decision")},
+        }
+        digest = hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest()
+        return {**record, "digest": {"algorithm": "SHA-256", "value": digest},
+                "generated_at": time.time(), "generated_by": by,
+                "system": {"name": "etchmem", "version": __version__,
+                           "config": stream.current().version}}
+
+    def confirm(self, etch_id: str, *, by: str, note: str | None = None) -> dict | None:
+        """A person says this belief still holds. It leaves the "not confirmed
+        lately" queue and the confirmation is kept in its history."""
+        e = self.stores.right.get_etch(etch_id)
+        if e is None:
+            return None
+        now = time.time()
+        self.stores.right.touch_etch(etch_id, now)
+        self._log(by, "confirm", etch_id, **({"note": note} if note else {}))
+        return {"etch_id": etch_id, "confirmed_at": now}
+
     def activity(self, limit: int = 200, offset: int = 0) -> dict:
         rows, total = self.stores.right.list_activity(limit=limit, offset=offset)
         return {"activity": rows, "total": total}

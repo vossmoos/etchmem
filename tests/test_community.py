@@ -613,3 +613,100 @@ def test_direct_training_never_calls_a_model(svc):
     finally:
         _config.settings.value_sim = saved
     assert _client("k-ebdr").get("/v1/brief").json()["count"] == 2
+
+
+# ── search, trace, report ────────────────────────────────────────────────────
+
+def test_search_finds_by_words_groups_by_subject_and_respects_access(svc):
+    _seed(svc)
+    c = _client("t-anna")
+    hit = c.get("/v1/search", params={"q": "outreach short"}).json()
+    assert hit["subjects"][0]["entity_name"] == "Cold outreach"       # words before meaning
+    b = hit["subjects"][0]["beliefs"][0]
+    assert b["kind"] == "instruction" and b["match"] == "words" and b["origin"] == "maintainer"
+    assert all(x["match"] == "meaning" for s in hit["subjects"][1:] for x in s["beliefs"])
+
+    everything = c.get("/v1/search").json()
+    assert everything["total"] == 3 and everything["subjects_total"] == 3
+    assert everything["facets"]["kind"] == {"fact": 2, "instruction": 1}
+    assert c.get("/v1/search", params={"kind": "fact"}).json()["total"] == 2
+    assert c.get("/v1/search", params={"origin": "learned"}).json()["total"] == 2
+    assert c.get("/v1/search", params={"entity_type": "product"}).json()["total"] == 1
+    assert c.get("/v1/search", params={"limit": 1}).json()["subjects"].__len__() == 1
+
+    # An agent, and an admin looking as that agent, find only what it may read.
+    assert _client("k-reader").get("/v1/search").json()["total"] == 1
+    as_ebdr = _client("t-anna", **{"X-Etchmem-As-Agent": "ebdr"}).get("/v1/search").json()
+    assert {s["entity_name"] for s in as_ebdr["subjects"]} == {"Cold outreach", "MSM-0808"}
+
+
+def test_trace_tells_the_whole_story_with_a_stable_digest(svc):
+    svc.remember(data="rule-emoji", source="ebdr-agent", scope="ebdr", extract_mode="immediate")
+    svc.sleep()
+    c = _client("t-anna")
+    held = c.get("/v1/inbox").json()["items"][0]
+    c.post(f"/v1/review/{held['id']}", json={"decision": "approve", "note": "fine for now"})
+    etch_id = f"{held['entity_id']}::messaging_rule"
+
+    t = c.get(f"/v1/etch/{etch_id}/trace").json()
+    assert t["belief"]["kind"] == "instruction" and t["policy"]["review"] == "required"
+    claim = t["claims"][0]
+    assert claim["in_force"] and claim["review"]["decided_by"] == "anna"
+    assert claim["review"]["note"] == "fine for now"
+    assert [s["source"] for s in t["signals"]] == ["ebdr-agent"]
+    kinds = [e["type"] for e in t["timeline"]]
+    assert kinds.index("signal") < kinds.index("decision") < kinds.index("version")
+    assert t["generated_by"] == "anna" and t["counts"]["decisions"] == 1
+
+    # Reading the record, also as a report, does not change it; a change does.
+    digest = t["digest"]["value"]
+    assert c.get(f"/v1/etch/{etch_id}/report").status_code == 200
+    assert c.get(f"/v1/etch/{etch_id}/trace").json()["digest"]["value"] == digest
+    c.post("/v1/confirm", json={"etch_id": etch_id})
+    after = c.get(f"/v1/etch/{etch_id}/trace").json()
+    assert after["digest"]["value"] != digest
+    assert "Confirmed as still valid" in [e["title"] for e in after["timeline"]]
+
+    assert _client("k-ebdr").get(f"/v1/etch/{etch_id}/trace").status_code == 403
+    assert c.get("/v1/etch/nobody::nothing/trace").status_code == 404
+
+
+def test_report_comes_as_a_printable_record_as_json_and_as_prov(svc):
+    _seed(svc)
+    c = _client("t-anna")
+    etch_id = c.get("/v1/search", params={"q": "MSM-0808"}).json()["subjects"][0]["beliefs"][0]["id"]
+    html = c.get(f"/v1/etch/{etch_id}/report")
+    assert html.headers["content-type"].startswith("text/html")
+    assert "attachment" in html.headers["content-disposition"]
+    digest = c.get(f"/v1/etch/{etch_id}/trace").json()["digest"]["value"]
+    for expected in ("Knowledge provenance record", "MSM-0808", "4200 EUR", digest,
+                     "Decisions and human oversight", "Version history"):
+        assert expected in html.text
+
+    rec = c.get(f"/v1/etch/{etch_id}/report", params={"format": "json"}).json()
+    assert rec["record"] == "etchmem.trace/1" and rec["digest"]["value"] == digest
+
+    prov = c.get(f"/v1/etch/{etch_id}/report", params={"format": "prov"}).json()
+    assert prov["prefix"]["prov"] == "http://www.w3.org/ns/prov#"
+    types = {e["prov:type"] for e in prov["entity"].values()}
+    assert types == {"em:Signal", "em:Statement", "em:BeliefVersion"}
+    assert prov["wasDerivedFrom"] and prov["wasAttributedTo"] and prov["wasGeneratedBy"]
+
+    acts = c.get("/v1/activity").json()["activity"]
+    assert sum(1 for a in acts if a["action"] == "report") == 3
+    assert c.get(f"/v1/etch/{etch_id}/report", params={"format": "docx"}).status_code == 422
+
+
+def test_confirming_a_belief_takes_it_out_of_the_stale_queue(svc, cfg):
+    _write(cfg, ext=EXT.replace("description: Catalogue price of a product.",
+                                "description: Catalogue price of a product.\n"
+                                "    stale_after_days: 30"))
+    stream.reload()
+    _seed(svc)
+    c = _client("t-anna")
+    etch = svc.stores.right.list_etches(properties=["list_price"], limit=5, offset=0)[0][0][0]
+    svc.stores.right.touch_etch(etch.id, etch.updated_at - 40 * 86400)
+    stale = [i for i in c.get("/v1/inbox").json()["items"] if i["type"] == "stale"]
+    assert [i["id"] for i in stale] == [etch.id]
+    assert c.post("/v1/confirm", json={"etch_id": etch.id}).status_code == 200
+    assert not [i for i in c.get("/v1/inbox").json()["items"] if i["type"] == "stale"]
