@@ -596,3 +596,20 @@ def test_health_reports_the_configuration_and_a_refused_change(svc, cfg):
     assert h["config_error"] and h["status"] == "ok"
     acts = _client("k-admin").get("/v1/activity").json()["activity"]
     assert acts[0]["action"] == "config.refused"
+
+
+def test_direct_training_never_calls_a_model(svc):
+    """Also when the new rule is close to an existing one of the same subject."""
+    class Boom:
+        def same_value(self, *a, **k):
+            raise AssertionError("training asked a model")
+    pipe = svc.get_pipeline()
+    pipe._judge, pipe._judge_injected = Boom(), True
+    _config.settings.value_sim, saved = -1.0, _config.settings.value_sim   # everything is "near"
+    try:
+        for text in ("Keep it short.", "Keep it very short."):
+            svc.train(scope="ebdr", by="anna", subject="Cold outreach",
+                      property="messaging_rule", text=text)
+    finally:
+        _config.settings.value_sim = saved
+    assert _client("k-ebdr").get("/v1/brief").json()["count"] == 2

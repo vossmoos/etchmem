@@ -477,6 +477,10 @@ async function saveInstruction() {
   const body = { scope: $("#t-scope").value.trim(), subject: $("#t-subject").value.trim(),
                  property: $("#t-prop").value, text: $("#t-text").value.trim(),
                  value: $("#t-label").value.trim() || null };
+  // The subject's type: what it already is, else the type the property is for.
+  const known = S.brief.sections.find(x => x.subject.toLowerCase() === body.subject.toLowerCase());
+  const spec = S.config.properties.find(x => x.name === body.property);
+  body.subject_type = (known && known.type) || (spec && spec.entity_types[0]) || "topic";
   const old = $("#t-old").value, oldEtch = $("#t-old-etch").value;
   const out = await call("v1/train", { method: "POST", body });
   // An edit replaces: the earlier wording leaves force unless it kept its name.

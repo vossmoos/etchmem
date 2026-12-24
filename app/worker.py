@@ -158,6 +158,7 @@ class Pipeline:
         self._entities = EntityResolver(stores.right, embedder, self._registry)
         self._judge = judge
         self._judge_injected = judge is not None
+        self._direct = False          # True while `teach` writes a claim
         # Rebuilds the extractor when the vocabulary changes (its prompt carries
         # the declared properties). None = the extractor was given, keep it.
         self._extractor_factory = extractor_factory
@@ -696,7 +697,10 @@ class Pipeline:
                     top_k=max(1, settings.value_candidates))
                 if sim >= settings.value_sim]
         verdict = None
-        if near:
+        # Direct training stores what a person wrote without asking a model;
+        # the consolidation job compares it with its neighbours later.
+        direct = self._direct
+        if near and not direct:
             try:
                 judge = self.value_judge()
                 verdict = _with_retry(lambda: judge.same_value(
@@ -726,7 +730,8 @@ class Pipeline:
         right.add_value(entity_id=entity.id, prop=prop, scope=rep.scope, value=value,
                         value_norm=normalize_value(value), text=text, vec=vec)
         link({"id": vid, "text": text})
-        if not near or (verdict is not None and not settings.consolidate_recheck_new):
+        if (not near and not direct) or (
+                verdict is not None and not settings.consolidate_recheck_new):
             # Already compared with its neighbours here: the consolidation job
             # does not judge it again. A failed judgement leaves it for the job,
             # and so does a NEW verdict when consolidate_recheck_new is on.
@@ -876,7 +881,11 @@ class Pipeline:
             ec = ExtractedClaim(entity_name=subject, entity_type=subject_type, property=prop,
                                 value=value, detail=detail or None, polarity=polarity,
                                 confidence=1.0)
-            self._write_claim(ec, entity, rep, [source], [sig_id], now, summary)
+            self._direct = True
+            try:
+                self._write_claim(ec, entity, rep, [source], [sig_id], now, summary)
+            finally:
+                self._direct = False
             if self._registry.approves(source):
                 # Said again by someone who may approve: an earlier rejection or
                 # retirement of this very value no longer stands.

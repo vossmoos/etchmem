@@ -33,6 +33,9 @@ def _database_engine(monkeypatch):
     settings = _config.settings
     saved = (settings.database_url, settings.database_schema, settings.api_key)
     settings.api_key = ""
+    # Nor does a developer's local ./config folder: tests name their own.
+    monkeypatch.setattr(settings, "config_dir", "")
+    monkeypatch.setattr(settings, "config_repo", "")
     # Keys come only from what a test sets, never from a developer's .env.
     monkeypatch.setattr(_access, "_dotenv", lambda: {})
     for name in [n for n in os.environ if n.startswith(("ETCHMEM_AGENT__", "ETCHMEM_UI_TOKEN__"))]:
