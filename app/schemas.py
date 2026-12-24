@@ -10,8 +10,13 @@ from pydantic import BaseModel, Field
 
 class RememberRequest(BaseModel):
     data: str = Field(..., description="Raw text signal to store.")
-    source: str = Field(..., description="Who produced this signal, e.g. 'agent-33'.")
-    scope: str = Field(..., description="Tag / domain of the signal, e.g. 'sales'.")
+    source: str | None = Field(
+        None, description="Who produced this signal, e.g. 'agent-33'. Required with an "
+                          "admin key; with an agent key it is always the agent's own "
+                          "writer name, whatever is sent.")
+    scope: str | None = Field(
+        None, description="Tag / domain of the signal, e.g. 'sales'. Required with an admin "
+                          "key; with an agent key it is the scope the agent writes to.")
     extract_mode: Literal["immediate", "deferred"] = Field(
         "deferred",
         description="'immediate' = extract on the next worker tick (urgent); "
@@ -32,6 +37,11 @@ class RememberRequest(BaseModel):
                           "earlier messages; same words in another context = another signal.")
     context_parent: str | None = Field(
         None, description="The conversation around it, e.g. the channel of a thread.")
+    capture: Literal["remember", "record"] = Field(
+        "remember",
+        description="'record' = passive capture (a transcript, a tool result nobody asked "
+                    "to keep): the raw text is never shown to other readers, and a fact only "
+                    "recorded signals support waits for review until it is seen again.")
     source_record_id: str | None = Field(
         None, description="The record this came from in its source system, e.g. "
                           "'zendesk:ticket:123'. Lets an erasure there be followed here "
@@ -68,6 +78,10 @@ _QUOTES_HELP = ("Each belief's `quote`: 'full' (default) = author, source record
                 "a wording, for shorter replies.")
 
 
+_COLLECTION_HELP = ("Only knowledge in this collection (or any of several), as declared in "
+                    "collections.yaml. An agent can name only collections it was granted.")
+
+
 _WRITERS_HELP = ("Only beliefs ALL of whose writers (deposit sources) are in this list; "
                  "omit for no filter. A gateway sets it from the caller's permissions.")
 
@@ -75,6 +89,9 @@ _WRITERS_HELP = ("Only beliefs ALL of whose writers (deposit sources) are in thi
 class RecallRequest(BaseModel):
     query: str
     scope: Scopes = Field(None, description=_SCOPE_HELP)
+    collection: str | list[str] | None = Field(None, description=_COLLECTION_HELP)
+    kind: str | list[str] | None = Field(
+        None, description="Only these kinds: fact, instruction, experience.")
     writers: list[str] | None = Field(None, description=_WRITERS_HELP)
     source: str | None = None
     top_k: int = Field(5, ge=1, le=50)
@@ -172,6 +189,7 @@ class RecallResult(BaseModel):
     quote: Quote | None = None
     values: list[ValueWeight] = Field(default_factory=list)
     value_conflicts: list[ValueConflictOut] = Field(default_factory=list)
+    kind: str | None = Field(None, description="fact | instruction | experience")
     created_at: float = 0.0
     updated_at: float | None = None
 
@@ -198,6 +216,7 @@ class SleepResponse(BaseModel):
     reverse_retired: int = 0
     values_matched: int = 0
     claims_not_reinforcing: int = 0
+    claims_held: int = Field(0, description="Values held for review instead of being used.")
     entities: dict[str, int] = Field(
         default_factory=dict,
         description="How subjects were identified: entities_by_key / by_alias / "
@@ -230,6 +249,8 @@ class EtchOut(BaseModel):
         default_factory=list,
         description="For properties compared by meaning: values of this belief that "
                     "contradict each other, or hold under different conditions.")
+    kind: str | None = Field(None, description="fact | instruction | experience")
+    state: str = Field("approved", description="approved | deprecated (no approved value left)")
     created_at: float
     updated_at: float
 
@@ -345,6 +366,7 @@ class KnowledgeResponse(BaseModel):
 class AssociateRequest(BaseModel):
     query: str
     scope: Scopes = Field(None, description=_SCOPE_HELP)
+    collection: str | list[str] | None = Field(None, description=_COLLECTION_HELP)
     top_k: int = Field(5, ge=1, le=50)
     hops: int = Field(1, ge=0, le=1, description="1 follows declared relations.")
     as_of_basis: Literal["ingest", "event"] = Field(
@@ -561,10 +583,38 @@ class StatsResponse(BaseModel):
     values: int = 0
     values_merged: int = 0
     value_conflicts: int = 0
+    held_for_review: int = Field(0, description="Values waiting in the review inbox.")
     sources_without_trust: list[str] = Field(
         default_factory=list,
         description="Deposit sources seen but not declared in a `sources:` block "
                     "(or ETCHMEM_SOURCE_TRUST_JSON). They get the default trust.")
+
+
+class TrainRequest(BaseModel):
+    """Knowledge written by a person. `mode: direct` stores exactly what is given,
+    at once, with no model involved; `mode: text` deposits free text that the
+    pipeline reads like any other signal. Either way the writer is
+    `maintainer:<who>`, which needs no further approval."""
+    scope: str
+    mode: Literal["direct", "text"] = "direct"
+    subject: str | None = Field(None, description="What it is about (direct mode).")
+    subject_type: str = "topic"
+    property: str | None = Field(None, description="The property it is a value of (direct mode).")
+    value: str | None = Field(
+        None, description="Short label naming it. Left out, it is taken from the text.")
+    text: str | None = Field(None, description="The full wording.")
+    context: str | None = None
+
+
+class ReviewRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    note: str | None = Field(None, description="Why. Do not put personal data here.")
+
+
+class RetireRequest(BaseModel):
+    etch_id: str
+    value: str | None = Field(None, description="One value of the belief; left out = all.")
+    note: str | None = None
 
 
 class HealthResponse(BaseModel):
@@ -578,3 +628,10 @@ class HealthResponse(BaseModel):
     claims_anonymization: bool = False
     database: str = "duckdb"
     auth: bool = False
+    config: str = Field("none", description="Version of the configuration in force "
+                                            "(Git commit, or a hash of the files).")
+    config_mode: str = "ext-only"
+    config_error: list[str] = Field(
+        default_factory=list,
+        description="Why the newest configuration change was refused; the last good "
+                    "one stays in force. Empty = up to date.")

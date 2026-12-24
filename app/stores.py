@@ -41,6 +41,16 @@ C_CONSOLIDATED = "consolidated"
 # What an erased belief version reads afterwards.
 ERASED = "[erased]"
 
+# Whether a belief is in force. Separate from `status` (settled / contested),
+# which says how well it is known.
+E_APPROVED = "approved"
+E_DEPRECATED = "deprecated"            # no approved value left; kept for its history
+
+# Review state of one claim (a value of one subject and property).
+R_CANDIDATE = "candidate"              # held: proposed, not used
+R_APPROVED = "approved"
+R_REJECTED = "rejected"                # remembered: the same value stays out
+
 
 # ── Row dataclasses ──────────────────────────────────────────────────────────
 
@@ -147,6 +157,7 @@ class Etch:
     # A retracted value is not deleted: it stays here with a low weight, so the
     # memory knows both that it is no longer valid and that it once was.
     values: list[dict] = field(default_factory=list)
+    state: str = E_APPROVED
 
 
 @dataclass
@@ -220,7 +231,7 @@ _CLAIM_COLS = """id, entity_id, entity_name, property, value, value_norm,
 _ETCH_COLS = """id, entity_id, entity_name, property, current_value, status,
                 confidence, narrative, version, scope, source, claim_ids,
                 source_ids, created_at, updated_at, embedding, value_entity_id,
-                details, evidence, value_weights"""
+                details, evidence, value_weights, state"""
 _ENTITY_COLS = "id, name, type, aliases, scope, created_at, updated_at, embedding"
 
 
@@ -376,13 +387,14 @@ class LeftStore:
         where = " AND ".join(clauses)
         with self._lock:
             rows = self._x(
-                f"""SELECT id, content, source, scope, created_at,
+                f"""SELECT id, content, source, scope, created_at, metadata,
                            {{DIST:embedding}} AS dist
                     FROM signals WHERE {where} ORDER BY dist LIMIT ?""",
                 [self._db.vec(qvec), *params, top_k],
             ).fetchall()
-        return [Hit(r[0], r[1], 1.0 - float(r[5]),
-                    {"source": r[2], "scope": r[3], "created_at": r[4]}) for r in rows]
+        return [Hit(r[0], r[1], 1.0 - float(r[6]),
+                    {"source": r[2], "scope": r[3], "created_at": r[4],
+                     "metadata": _u(r[5], {})}) for r in rows]
 
     def expire(self, now: float | None = None) -> int:
         now = now or time.time()
@@ -703,7 +715,29 @@ class RightStore:
                     value_entity_id VARCHAR,
                     details      VARCHAR,
                     evidence     VARCHAR,
-                    value_weights VARCHAR
+                    value_weights VARCHAR,
+                    state        VARCHAR
+                )""")
+            self._x("""
+                CREATE TABLE IF NOT EXISTS claim_reviews (
+                    claim_id    VARCHAR PRIMARY KEY,
+                    entity_id   VARCHAR,
+                    property    VARCHAR,
+                    scope       VARCHAR,
+                    state       VARCHAR,
+                    decided_by  VARCHAR,
+                    decided_at  {DOUBLE},
+                    note        VARCHAR,
+                    created_at  {DOUBLE}
+                )""")
+            self._x("""
+                CREATE TABLE IF NOT EXISTS activity (
+                    id          VARCHAR PRIMARY KEY,
+                    happened_at {DOUBLE},
+                    actor       VARCHAR,
+                    action      VARCHAR,
+                    target      VARCHAR,
+                    detail      VARCHAR
                 )""")
             self._x("""
                 CREATE TABLE IF NOT EXISTS etch_versions (
@@ -795,6 +829,10 @@ class RightStore:
                 "CREATE INDEX IF NOT EXISTS etches_entity_idx ON etches (entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_value_entity_idx ON etches (value_entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_scope_idx ON etches (scope)",
+                "CREATE INDEX IF NOT EXISTS claim_reviews_pair_idx ON claim_reviews (entity_id, property)",
+                "CREATE INDEX IF NOT EXISTS claim_reviews_state_idx ON claim_reviews (state)",
+                "CREATE INDEX IF NOT EXISTS activity_at_idx ON activity (happened_at)",
+                "CREATE INDEX IF NOT EXISTS etch_versions_at_idx ON etch_versions (created_at)",
             ):
                 self._x(sql)
             self._db.check_vector_dim("entities", "embedding")
@@ -809,7 +847,7 @@ class RightStore:
     def _migrate(self) -> None:
         """Additive migration for right DBs created before relations existed."""
         cols = self._db.columns("etches")
-        for col in ("value_entity_id", "details", "evidence", "value_weights"):
+        for col in ("value_entity_id", "details", "evidence", "value_weights", "state"):
             if col not in cols:
                 self._x(f"ALTER TABLE etches ADD COLUMN {col} VARCHAR")
         vcols = self._db.columns("etch_versions")
@@ -1000,13 +1038,13 @@ class RightStore:
                 """INSERT INTO etches (id, entity_id, entity_name, property,
                     current_value, status, confidence, narrative, version, scope,
                     source, claim_ids, source_ids, created_at, updated_at, embedding,
-                    value_entity_id, details, evidence, value_weights)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,{VEC},?,?,?,?)""",
+                    value_entity_id, details, evidence, value_weights, state)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,{VEC},?,?,?,?,?)""",
                 [e.id, e.entity_id, e.entity_name, e.property, e.current_value, e.status,
                  e.confidence, e.narrative, e.version, e.scope, e.source,
                  _j(e.claim_ids), _j(e.source_ids), e.created_at, e.updated_at,
                  self._db.vec(e.embedding), e.value_entity_id, _j(e.details),
-                 _j(e.evidence), _j(e.values)])
+                 _j(e.evidence), _j(e.values), e.state or E_APPROVED])
 
     def delete_etch(self, etch_id: str) -> int:
         """A belief and every version of it. Returns the versions removed."""
@@ -1088,7 +1126,8 @@ class RightStore:
         return self._row_to_version(r) if r else None
 
     def search_etches(self, qvec, top_k, scope=None) -> list[Hit]:
-        clauses, params = ["embedding IS NOT NULL"], []
+        clauses, params = ["embedding IS NOT NULL",
+                           "(state IS NULL OR state <> 'deprecated')"], []
         sc, sp = scope_clause("scope", scope)
         if sc:
             clauses.append(sc); params.extend(sp)
@@ -1113,7 +1152,8 @@ class RightStore:
         return out
 
     def etches_for_entity(self, entity_id: str,
-                          scope: str | Sequence[str] | None = None) -> list[Etch]:
+                          scope: str | Sequence[str] | None = None,
+                          include_deprecated: bool = False) -> list[Etch]:
         """Every belief held about one subject.
 
         Exhaustive and ordered, unlike `search_etches`, which ranks by
@@ -1125,6 +1165,8 @@ class RightStore:
         sc, sp = scope_clause("scope", scope)
         if sc:
             clauses.append(sc); params.extend(sp)
+        if not include_deprecated:
+            clauses.append("(state IS NULL OR state <> 'deprecated')")
         with self._lock:
             rows = self._x(
                 f"""SELECT {_ETCH_COLS} FROM etches WHERE {' AND '.join(clauses)}
@@ -1137,6 +1179,7 @@ class RightStore:
                     status: str | None = None,
                     min_confidence: float | None = None,
                     limit: int = 500, offset: int = 0,
+                    include_deprecated: bool = False,
                     ) -> tuple[list[tuple[Etch, str | None]], int]:
         """Beliefs matching plain filters, newest first, with the subject's type.
 
@@ -1159,6 +1202,8 @@ class RightStore:
             clauses.append("e.status = ?"); params.append(status)
         if min_confidence is not None:
             clauses.append("e.confidence >= ?"); params.append(min_confidence)
+        if not include_deprecated:
+            clauses.append("(e.state IS NULL OR e.state <> 'deprecated')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         cols = ", ".join(f"e.{c.strip()}" for c in _ETCH_COLS.split(","))
         with self._lock:
@@ -1177,17 +1222,142 @@ class RightStore:
         with self._lock:
             rows = self._x(
                 f"""SELECT {_ETCH_COLS}
-                    FROM etches ORDER BY updated_at DESC""").fetchall()
+                    FROM etches WHERE (state IS NULL OR state <> 'deprecated')
+                    ORDER BY updated_at DESC""").fetchall()
         return [self._row_to_etch(r) for r in rows]
 
     def count_etches(self) -> int:
         with self._lock:
-            return int(self._x("SELECT count(*) FROM etches").fetchone()[0])
+            return int(self._x(
+                "SELECT count(*) FROM etches WHERE (state IS NULL OR state <> 'deprecated')"
+            ).fetchone()[0])
 
     def count_contested(self) -> int:
         with self._lock:
             return int(self._x(
-                "SELECT count(*) FROM etches WHERE status = 'contested'").fetchone()[0])
+                """SELECT count(*) FROM etches WHERE status = 'contested'
+                   AND (state IS NULL OR state <> 'deprecated')""").fetchone()[0])
+
+    def contested_etches(self, limit: int = 500) -> list[Etch]:
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {_ETCH_COLS} FROM etches WHERE status = 'contested'
+                    AND (state IS NULL OR state <> 'deprecated')
+                    ORDER BY updated_at DESC LIMIT ?""", [limit]).fetchall()
+        return [self._row_to_etch(r) for r in rows]
+
+    def etches_unchanged_since(self, properties: Sequence[str], before: float,
+                               limit: int = 500) -> list[Etch]:
+        """Beliefs of these properties nobody touched since `before`."""
+        if not properties:
+            return []
+        clause, params = _in("property", list(properties))
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {_ETCH_COLS} FROM etches WHERE {clause} AND updated_at < ?
+                    AND (state IS NULL OR state <> 'deprecated')
+                    ORDER BY updated_at LIMIT ?""", [*params, before, limit]).fetchall()
+        return [self._row_to_etch(r) for r in rows]
+
+    def versions_since(self, since: float, limit: int = 500) -> list[dict[str, Any]]:
+        """Every belief change recorded after `since`, newest first."""
+        with self._lock:
+            rows = self._x(
+                """SELECT version, current_value, status, confidence, narrative,
+                          triggered_by, created_at, event_at, details, evidence,
+                          value_weights, etch_id
+                   FROM etch_versions WHERE created_at >= ?
+                   ORDER BY created_at DESC, version DESC LIMIT ?""",
+                [since, limit]).fetchall()
+        return [{**self._row_to_version(r), "etch_id": r[11]} for r in rows]
+
+    # ── review: which claims are in force ────────────────────────────────
+    # A row exists only for a claim that was held or decided by a person. A
+    # claim without a row follows its property's policy.
+
+    _REVIEW_COLS = ("claim_id, entity_id, property, scope, state, decided_by, decided_at, "
+                    "note, created_at")
+
+    @staticmethod
+    def _row_to_review(r) -> dict[str, Any]:
+        return {"claim_id": r[0], "entity_id": r[1], "property": r[2], "scope": r[3],
+                "state": r[4], "decided_by": r[5], "decided_at": r[6], "note": r[7],
+                "created_at": r[8]}
+
+    def reviews_for_pair(self, entity_id: str, prop: str) -> dict[str, dict]:
+        with self._lock:
+            rows = self._x(
+                f"""SELECT {self._REVIEW_COLS} FROM claim_reviews
+                    WHERE entity_id = ? AND property = ?""", [entity_id, prop]).fetchall()
+        return {r[0]: self._row_to_review(r) for r in rows}
+
+    def get_review(self, claim_id: str) -> dict | None:
+        with self._lock:
+            r = self._x(f"SELECT {self._REVIEW_COLS} FROM claim_reviews WHERE claim_id = ?",
+                        [claim_id]).fetchone()
+        return self._row_to_review(r) if r else None
+
+    def set_review(self, claim_id: str, *, entity_id: str, prop: str, scope: str | None,
+                   state: str, decided_by: str | None = None, note: str | None = None) -> None:
+        now = time.time()
+        with self._lock:
+            existing = self._x("SELECT created_at FROM claim_reviews WHERE claim_id = ?",
+                               [claim_id]).fetchone()
+            self._x("DELETE FROM claim_reviews WHERE claim_id = ?", [claim_id])
+            self._x(
+                f"INSERT INTO claim_reviews ({self._REVIEW_COLS}) VALUES (?,?,?,?,?,?,?,?,?)",
+                [claim_id, entity_id, prop, scope, state, decided_by,
+                 now if decided_by else None, note, existing[0] if existing else now])
+
+    def list_reviews(self, state: str = R_CANDIDATE, limit: int = 500,
+                     offset: int = 0) -> tuple[list[dict], int]:
+        with self._lock:
+            total = int(self._x("SELECT count(*) FROM claim_reviews WHERE state = ?",
+                                [state]).fetchone()[0])
+            rows = self._x(
+                f"""SELECT {self._REVIEW_COLS} FROM claim_reviews WHERE state = ?
+                    ORDER BY created_at DESC, claim_id LIMIT ? OFFSET ?""",
+                [state, limit, offset]).fetchall()
+        return [self._row_to_review(r) for r in rows], total
+
+    def count_reviews(self, state: str = R_CANDIDATE) -> int:
+        with self._lock:
+            return int(self._x("SELECT count(*) FROM claim_reviews WHERE state = ?",
+                               [state]).fetchone()[0])
+
+    def delete_reviews(self, claim_ids: Sequence[str]) -> int:
+        if not claim_ids:
+            return 0
+        clause, params = _in("claim_id", list(claim_ids))
+        with self._lock:
+            self._x(f"DELETE FROM claim_reviews WHERE {clause}", params)
+        return len(claim_ids)
+
+    # ── activity: who changed what ───────────────────────────────────────
+    # Governance and configuration events only (training, approvals,
+    # rejections, reloads). `detail` holds ids and counts, never knowledge text.
+
+    def add_activity(self, actor: str, action: str, target: str = "",
+                     detail: dict | None = None) -> None:
+        with self._lock:
+            self._x("INSERT INTO activity (id, happened_at, actor, action, target, detail) "
+                    "VALUES (?,?,?,?,?,?)",
+                    [content_hash(f"{time.time_ns()}{actor}{action}{target}")[:24],
+                     time.time(), actor, action, target, _j(detail or {})])
+
+    def delete_activity_for(self, target_prefix: str) -> None:
+        """Entries about an erased subject: its id is part of the target."""
+        with self._lock:
+            self._x("DELETE FROM activity WHERE starts_with(target, ?)", [target_prefix])
+
+    def list_activity(self, limit: int = 200, offset: int = 0) -> tuple[list[dict], int]:
+        with self._lock:
+            total = int(self._x("SELECT count(*) FROM activity").fetchone()[0])
+            rows = self._x(
+                """SELECT id, happened_at, actor, action, target, detail FROM activity
+                   ORDER BY happened_at DESC, id LIMIT ? OFFSET ?""", [limit, offset]).fetchall()
+        return [{"id": r[0], "at": r[1], "actor": r[2], "action": r[3], "target": r[4],
+                 "detail": _u(r[5], {})} for r in rows], total
 
     # ── erasure tombstones ───────────────────────────────────────────────
 
@@ -1238,7 +1408,8 @@ class RightStore:
                     version=r[8], scope=r[9], source=r[10], claim_ids=_u(r[11], []),
                     source_ids=_u(r[12], []), created_at=r[13], updated_at=r[14],
                     embedding=_vec(r[15]), value_entity_id=r[16], details=_u(r[17], []),
-                    evidence=_u(r[18], {}), values=_u(r[19], []))
+                    evidence=_u(r[18], {}), values=_u(r[19], []),
+                    state=r[20] or E_APPROVED)
 
 
     # ── values compared by meaning ──────────────────────────────────────────
@@ -1446,6 +1617,18 @@ class RightStore:
                 f"""SELECT a_id, b_id, entity_id, property, scope, kind, condition, reason,
                            sig, run_id, created_at FROM value_links WHERE {clause}
                     ORDER BY created_at""", params).fetchall()
+        return [{"a_id": r[0], "b_id": r[1], "entity_id": r[2], "property": r[3],
+                 "scope": r[4], "kind": r[5], "condition": r[6] or "", "reason": r[7] or "",
+                 "sig": r[8] or "", "run_id": r[9], "created_at": r[10]} for r in rows]
+
+    def list_value_links(self, kinds: Sequence[str], limit: int = 500) -> list[dict]:
+        """Every link of these kinds, newest first (for the review inbox)."""
+        ck, pk = _in("kind", list(kinds))
+        with self._lock:
+            rows = self._x(
+                f"""SELECT a_id, b_id, entity_id, property, scope, kind, condition, reason,
+                           sig, run_id, created_at FROM value_links WHERE {ck}
+                    ORDER BY created_at DESC LIMIT ?""", [*pk, limit]).fetchall()
         return [{"a_id": r[0], "b_id": r[1], "entity_id": r[2], "property": r[3],
                  "scope": r[4], "kind": r[5], "condition": r[6] or "", "reason": r[7] or "",
                  "sig": r[8] or "", "run_id": r[9], "created_at": r[10]} for r in rows]

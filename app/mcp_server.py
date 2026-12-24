@@ -1,46 +1,46 @@
 """
-MCP interface — the same operations as the REST API, exposed as MCP *tools*.
+MCP interface — the six tools an agent needs, and nothing it does not.
 
-Mounted into the FastAPI app at /mcp (streamable HTTP, stateless, JSON
-responses), so one process serves both REST and MCP. Point any MCP client at:
+Mounted into the FastAPI app at /mcp and /v1/mcp (streamable HTTP, stateless,
+JSON responses), so one process serves both REST and MCP. Point any MCP client
+at:
 
-    http://<host>:<port>/mcp
+    http://<host>:<port>/v1/mcp          Authorization: Bearer <agent key>
 
 Tools:
-  remember      — deposit a raw signal
-  recall        — semantic recall over etches (+ time-travel via as_of)
-  sleep         — run one worker tick now (batch → extract → fold)
-  know          — every belief about one subject
-  etches        — every belief matching filters (scope, property, entity type...)
-  export        — dump all etches to JSON files
-  stats         — queue depths + counts
-  etch_history  — version timeline of one etch
-  dossier       — full provenance of one etch: versions, claims, raw signals
-  signal        — one signal: its status, what it is about, the claims from it
-  context       — one conversation: what it has been about, its signals in order
+  brief      — the complete instructions this agent may use (load at task start)
+  recall     — search knowledge by wording (+ time-travel via as_of)
+  know       — every belief about one subject
+  associate  — beliefs for a phrase, their subjects, and what those connect to
+  remember   — deposit something worth keeping
+  record     — deposit what happened (passive capture), for later consolidation
 
-Reads take `scope` as one scope or a list (any of them). Erasure (`forget`) is
-REST-only on purpose: an agent should not be able to delete memory by mistake.
+What an agent sees is decided by its key: the collections it was granted in
+agents.yaml, approved knowledge only. Its deposits are stamped with its own
+scope and writer name. Operations (sleep, export, stats, dossier, history,
+review, erasure) are REST-only on purpose: an agent should not be able to
+delete memory or run operations by mistake.
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from app import access
+
 mcp = FastMCP(
     "etchmem",
     instructions=(
-        "etchmem is a knowledge consolidation engine: deposit raw experience "
-        "with `remember`, let the pipeline fold it into consolidated, versioned "
-        "beliefs (etches), and query them with `recall` (ranked by wording), `know` "
-        "(one subject, exhaustive) or `etches` (filtered by scope, property and "
-        "entity type, exhaustive). Use `sleep` to force "
-        "a consolidation tick, `stats` for queue depths, `etch_history` for "
-        "the version timeline of one belief, `dossier` for why the system believes it, "
-        "`signal` for what one deposited signal became."
+        "etchmem is your organisation's governed memory. At the start of a task call "
+        "`brief` for the instructions that apply to you: it is complete, so follow it. "
+        "Use `recall` to search what is known by wording, `know` for everything about "
+        "one named subject, and `associate` when you cannot name the subject. Deposit "
+        "facts, decisions and outcomes worth keeping with `remember`; deposit what "
+        "happened (a transcript, a tool result) with `record`. You see only approved "
+        "knowledge in the collections you were granted; a belief marked contested is "
+        "an open question, not a fact."
     ),
     stateless_http=True,
     json_response=True,
@@ -58,65 +58,112 @@ def _svc():
     return get_service()
 
 
-@mcp.tool()
-def remember(
-    data: str,
-    source: str,
-    scope: str,
-    extract_mode: Literal["immediate", "deferred"] = "deferred",
-    metadata: dict[str, Any] | None = None,
-    occurred_at: str | float | None = None,
-    context: str | None = None,
-    context_parent: str | None = None,
-    source_record_id: str | None = None,
-    actor: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Deposit a raw signal (call note, tool output, email, decision...).
-    `source` = who produced it (e.g. 'agent-33'); `scope` = domain tag
-    (e.g. 'sales'). 'immediate' extract_mode skips batching for urgent facts.
-    `occurred_at` = when the fact actually happened (ISO-8601 or epoch
-    seconds), defaulting to now — always set it for historical records, or
-    they all arrive dated today and cannot be ordered against each other.
-    `context` = the conversation it was said in (a thread, a ticket's comments, a
-    meeting) and `context_parent` the one around it (the channel): it is then read
-    with what that conversation has been about. `source_record_id` = the record
-    it came from in its source system; `actor` = who deposited it."""
+def _reader(collection=None, kind=None):
+    """The read filter of the calling key (see app.access)."""
+    p = access.current()
+    if p.is_admin and collection is None and kind is None:
+        return None
+    return access.access_for(p, collection, kind)
+
+
+def _deposit(capture: str, data, source, scope, extract_mode, metadata, occurred_at, context,
+             context_parent, source_record_id, actor) -> dict[str, Any]:
+    from fastapi import HTTPException
+
+    from app.main import deposit_as
+    try:
+        source, scope, actor = deposit_as(access.current(), source, scope, actor)
+    except HTTPException as e:
+        return {"stored": False, "status": "refused", "error": e.detail}
     svc = _svc()
     sig_id, stored, parsed = svc.remember(
-        data=data, source=source, scope=scope,
-        extract_mode=extract_mode, metadata=metadata, occurred_at=occurred_at,
-        context=context, context_parent=context_parent,
-        source_record_id=source_record_id, actor=actor)
+        data=data, source=source, scope=scope, extract_mode=extract_mode, metadata=metadata,
+        occurred_at=occurred_at, context=context, context_parent=context_parent,
+        source_record_id=source_record_id, actor=actor, capture=capture)
     status = "new" if stored else ("erased" if svc.was_erased(sig_id) else "duplicate")
-    return {"id": sig_id, "stored": stored, "status": status,
+    return {"id": sig_id, "stored": stored, "status": status, "scope": scope, "source": source,
             "occurred_at": parsed, "occurred_at_declared": bool(parsed)}
+
+
+@mcp.tool()
+def brief(
+    collection: str | list[str] | None = None,
+    include_experience: bool = False,
+    scope: str | list[str] | None = None,
+    subject: str | None = None,
+) -> dict[str, Any]:
+    """The complete set of instructions that apply to you: rules written by a
+    maintainer and rules learned from experience that a person approved.
+
+    Call it once at the start of a task and follow it. It is exhaustive, not a
+    search: nothing is left out for ranking badly. `text` is the brief as plain
+    text; `sections` the same per subject, each item with its `origin`
+    (maintainer or learned) and how many `signals` support it. `version`
+    changes exactly when the content does: quote it when you report what you
+    worked from. `include_experience` adds what worked and what failed.
+    `collection`, `scope` and `subject` narrow it."""
+    p = access.current()
+    kinds = ("instruction", "experience") if include_experience else ("instruction",)
+    reader = access.access_for(p, collection) if (p.is_agent or collection) else None
+    return _svc().brief(access=reader, kinds=kinds, scope=scope, subject=subject)
 
 
 @mcp.tool()
 def recall(
     query: str,
     scope: str | list[str] | None = None,
-    source: str | None = None,
     top_k: int = 5,
+    collection: str | list[str] | None = None,
+    kind: str | list[str] | None = None,
     include_signals: bool = True,
     as_of: str | None = None,
     as_of_basis: Literal["ingest", "event"] = "ingest",
     quotes: Literal["ref", "full"] = "full",
-    writers: list[str] | None = None,
+    source: str | None = None,
     include_etches: bool = True,
 ) -> list[dict[str, Any]]:
-    """Semantic recall over consolidated beliefs (etches), optionally blended
-    with fresh raw signals. include_etches=False searches raw signals only:
-    with `source`, the texts one writer deposited (e.g. stored templates). Each belief has `details` (the wording) and a
-    `quote`: who said it, in which source record, when, and an excerpt of the
-    original text. quotes='ref' keeps the excerpt only where a belief has no
-    wording, for shorter replies. Pass an ISO-8601 `as_of` for time-travel: what
-    did the system believe at that moment?"""
+    """Search knowledge by wording: consolidated beliefs, optionally blended with
+    fresh raw signals you are allowed to see.
+
+    Each belief has `kind` (fact, instruction, experience), `status` (settled or
+    contested), `confidence`, `details` (the wording) and a `quote`: who said
+    it, in which source record, when, and an excerpt of the original text.
+    quotes='ref' keeps the excerpt only where a belief has no wording, for
+    shorter replies. `collection` and `kind` narrow the search. Pass an
+    ISO-8601 `as_of` for time-travel: what was believed at that moment?
+    include_etches=False searches raw signals only (with `source`, the texts
+    one writer deposited)."""
     results = _svc().recall(
         query=query, scope=scope, source=source, top_k=top_k,
         include_signals=include_signals, as_of=as_of, as_of_basis=as_of_basis,
-        quotes=quotes, writers=writers, include_etches=include_etches)
+        quotes=quotes, include_etches=include_etches, access=_reader(collection, kind))
     return [r.model_dump() for r in results]
+
+
+@mcp.tool()
+def know(
+    ref: str,
+    scope: str | list[str] | None = None,
+    entity_type: str | None = None,
+    collection: str | list[str] | None = None,
+    as_of: str | None = None,
+    as_of_basis: Literal["ingest", "event"] = "ingest",
+    quotes: Literal["ref", "full"] = "full",
+) -> dict[str, Any]:
+    """EVERY belief about one subject — exhaustive, unlike `recall`.
+
+    Use this when the question is "what do we know about X". `recall` ranks by
+    wording and returns top_k, so a fact can be missing without you being able
+    to tell. `ref` is an entity id ('product_msm_0808') or a surface name
+    ('MSM-0808'). `as_of` (ISO-8601) gives the beliefs as they stood then. Each
+    belief has `details` (the wording) and a `quote` (who said it, which source
+    record, when, and an excerpt of the original text)."""
+    facts = _svc().know(ref, as_of=as_of, entity_type=entity_type,
+                        as_of_basis=as_of_basis, scope=scope, quotes=quotes,
+                        access=_reader(collection))
+    if facts is None:
+        return {"error": f"no entity matching {ref!r}", "etches": []}
+    return facts.model_dump()
 
 
 @mcp.tool()
@@ -125,6 +172,7 @@ def associate(
     scope: str | list[str] | None = None,
     top_k: int = 5,
     hops: int = 1,
+    collection: str | list[str] | None = None,
     as_of: str | None = None,
     min_score: float = 0.15,
     as_of_basis: Literal["ingest", "event"] = "ingest",
@@ -138,144 +186,57 @@ def associate(
     by wording leads to the part that fixes it, which wording alone never
     would."""
     return _svc().associate(query=query, scope=scope, top_k=top_k, hops=hops,
-                            as_of=as_of, min_score=min_score,
-                            as_of_basis=as_of_basis).model_dump()
+                            as_of=as_of, min_score=min_score, as_of_basis=as_of_basis,
+                            access=_reader(collection)).model_dump()
 
 
 @mcp.tool()
-def know(
-    ref: str,
-    as_of: str | None = None,
-    entity_type: str | None = None,
-    as_of_basis: Literal["ingest", "event"] = "ingest",
-    scope: str | list[str] | None = None,
-    quotes: Literal["ref", "full"] = "full",
-    writers: list[str] | None = None,
+def remember(
+    data: str,
+    scope: str | None = None,
+    source: str | None = None,
+    extract_mode: Literal["immediate", "deferred"] = "deferred",
+    occurred_at: str | float | None = None,
+    context: str | None = None,
+    context_parent: str | None = None,
+    source_record_id: str | None = None,
+    actor: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """EVERY belief about one subject — exhaustive, unlike `recall`.
+    """Deposit something worth keeping: a fact, a decision, an outcome, a lesson.
 
-    recall retrieves by cue and can miss; `know` is direct access to everything
-    held about a subject.
-
-    Use this when the question is "what do we know about X". `recall` ranks by
-    embedding distance and returns top_k, so a fact can be missing without the
-    caller being able to tell. `ref` is an entity id ('product_msm_0808') or a
-    surface name ('MSM-0808'). `as_of` (ISO-8601) gives the beliefs as they
-    stood then. Each belief has `details` (the wording) and a `quote` (who said
-    it, which source record, when, and an excerpt of the original text);
-    quotes='ref' keeps the excerpt only where a belief has no wording."""
-    facts = _svc().know(ref, as_of=as_of, entity_type=entity_type,
-                        as_of_basis=as_of_basis, scope=scope, quotes=quotes,
-                        writers=writers)
-    if facts is None:
-        return {"error": f"no entity matching {ref!r}", "etches": []}
-    return facts.model_dump()
+    Write it as it was said; the memory extracts and consolidates it. With an
+    agent key, `scope` and `source` are yours and need not be given. A rule or
+    lesson you deposit may wait for a person's approval before any agent sees
+    it. `occurred_at` = when it actually happened (ISO-8601 or epoch seconds),
+    defaulting to now — always set it for historical records. `context` = the
+    conversation it was said in (a thread, a ticket's comments, a meeting) and
+    `context_parent` the one around it (the channel). `source_record_id` = the
+    record it came from in its source system; `actor` = the person you act for,
+    e.g. {"user": "anna@acme.com"}. 'immediate' extract_mode skips batching for
+    urgent facts."""
+    return _deposit("remember", data, source, scope, extract_mode, metadata, occurred_at,
+                    context, context_parent, source_record_id, actor)
 
 
 @mcp.tool()
-def etches(
-    scope: str | list[str] | None = None,
-    property: str | list[str] | None = None,
-    entity_type: str | list[str] | None = None,
-    status: Literal["settled", "contested"] | None = None,
-    min_confidence: float | None = None,
-    limit: int = 500,
-    offset: int = 0,
+def record(
+    data: str,
+    scope: str | None = None,
+    source: str | None = None,
+    occurred_at: str | float | None = None,
+    context: str | None = None,
+    context_parent: str | None = None,
+    source_record_id: str | None = None,
+    actor: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """EVERY belief matching the filters — exhaustive, not ranked, across subjects.
+    """Deposit what happened, without claiming it is worth remembering: a
+    conversation turn, a tool result, an outcome.
 
-    Use this for "all <property> beliefs in <scope>", e.g. every
-    incorrect_assumption for one tenant: scope='reportingmonetization',
-    property='incorrect_assumption'. `property` and `entity_type` take one name
-    or a list. Newest first; `total` counts every match, so page with `offset`
-    until offset + count >= total (`limit` is capped at 2000). `recall` ranks by
-    wording and cuts at top_k; `know` covers one subject; this filters."""
-    return _svc().etches(scope=scope, property=property, entity_type=entity_type,
-                         status=status, min_confidence=min_confidence,
-                         limit=limit, offset=offset).model_dump()
-
-
-@mcp.tool()
-def values(
-    scope: str | list[str] | None = None,
-    property: str | list[str] | None = None,
-    entity: str | None = None,
-    q: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> dict[str, Any]:
-    """Single values of properties that hold many values compared by meaning.
-
-    Without `q`: every value matching the filters, newest first, e.g. all
-    values of one property for one tenant: scope='acme', property='guideline'.
-    With `q`: the values closest in meaning to that text, within the same
-    filters. Each value comes with its full wording, how many signals stated it,
-    its sources, and the values it contradicts (`conflicts`): memory does not
-    pick a winner between those, you do. `entity` narrows to one subject."""
-    return _svc().values(scope=scope, property=property, entity=entity, q=q,
-                         limit=limit, offset=offset).model_dump()
-
-
-@mcp.tool()
-async def sleep() -> dict[str, int]:
-    """Run one full pipeline tick now: batch (dedup) → extract (claims) →
-    fold (etches). Returns counts of work done."""
-    # In a worker thread, never on the server's event loop: the pipeline makes blocking LLM
-    # calls (pydantic-ai run_sync), which fail with "this event loop is already running" on a
-    # running loop, and the server would answer nothing until the tick ended.
-    return await asyncio.to_thread(_svc().sleep)
-
-
-@mcp.tool()
-def export() -> dict[str, Any]:
-    """Export all consolidated etches to JSON files; returns the export
-    directory and the etches themselves."""
-    export_dir, etches = _svc().export()
-    return {"export_dir": export_dir, "count": len(etches),
-            "etches": [e.model_dump() for e in etches]}
-
-
-@mcp.tool()
-def stats() -> dict[str, Any]:
-    """Queue depths and counts: signals by status, claims, entities, etches,
-    contested beliefs, known scopes."""
-    return _svc().stats()
-
-
-@mcp.tool()
-def etch_history(etch_id: str) -> dict[str, Any]:
-    """Version timeline of one etch (id format: '<entity_id>::<property>') —
-    every belief change with narrative, confidence and triggering claims."""
-    return {"etch_id": etch_id, "versions": _svc().history(etch_id)}
-
-
-@mcp.tool()
-def dossier(etch_id: str) -> dict[str, Any]:
-    """Why the system believes something: the etch, its version timeline, the
-    claims that formed it (values, polarity, corroboration, sources) and the raw
-    signals behind them. Raw signals are withheld when claims anonymization is on
-    (`signals_omitted`). Id format: '<entity_id>::<property>'."""
-    d = _svc().dossier(etch_id)
-    if d is None:
-        return {"error": f"unknown etch {etch_id!r}"}
-    return d.model_dump()
-
-
-@mcp.tool()
-def signal(signal_id: str) -> dict[str, Any]:
-    """What one deposited signal became: its pipeline status (new, batched,
-    extracted), the subjects it was found to be about (`metadata.subjects`, with
-    the words that refer to each and why), and every claim extracted from it.
-    Use the id `remember` returned."""
-    s = _svc().signal(signal_id)
-    if s is None:
-        return {"error": f"unknown signal {signal_id!r}"}
-    return s.model_dump()
-
-
-@mcp.tool()
-def context(context_id: str) -> dict[str, Any]:
-    """One conversation as recorded (the id you passed as `context` or
-    `context_parent`): what it has been about (`focus`, most recent first) and its
-    signals in the order they were said."""
-    return _svc().context(context_id).model_dump()
+    The raw text is never shown to other readers. Facts found in it are
+    consolidated like any others, but one that only recorded signals support
+    waits until it is seen again or a person approves it. Use `remember` for
+    what you already know matters. Parameters as for `remember`."""
+    return _deposit("record", data, source, scope, "deferred", metadata, occurred_at,
+                    context, context_parent, source_record_id, actor)

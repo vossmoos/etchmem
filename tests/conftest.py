@@ -28,9 +28,15 @@ _PG_URL = os.environ.get("ETCHMEM_TEST_DATABASE_URL", "")
 def _database_engine(monkeypatch):
     from app import stores as _stores
 
+    from app import access as _access
+
     settings = _config.settings
     saved = (settings.database_url, settings.database_schema, settings.api_key)
     settings.api_key = ""
+    # Keys come only from what a test sets, never from a developer's .env.
+    monkeypatch.setattr(_access, "_dotenv", lambda: {})
+    for name in [n for n in os.environ if n.startswith(("ETCHMEM_AGENT__", "ETCHMEM_UI_TOKEN__"))]:
+        monkeypatch.delenv(name)
     schemas: set[str] = set()
     if _PG_URL:
         run = uuid.uuid4().hex[:8]
@@ -48,6 +54,11 @@ def _database_engine(monkeypatch):
         settings.database_url, settings.database_schema = "", ""
     yield
     settings.database_url, settings.database_schema, settings.api_key = saved
+    # The MCP session manager runs once per instance; let the next test that
+    # starts the app (TestClient as a context manager) run it again.
+    from app.mcp_server import mcp as _mcp
+    if _mcp._session_manager is not None:
+        _mcp._session_manager._has_started = False
     if schemas:
         import psycopg
 

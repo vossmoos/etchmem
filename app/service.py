@@ -19,6 +19,7 @@ from app.agents import (
 )
 from app.config import settings
 from app.embeddings import EmbeddingProvider, build_embedder
+from app.governance import Governance
 from app.hashing import content_hash
 from app.quotes import QuoteRequest, quotes_for
 from app.text import normalize_value
@@ -29,7 +30,10 @@ from app.schemas import (
     SignalRecordResponse, ValueConflictOut, ValueListResponse, ValueOut, ValueTensionOut,
     VersionOut,
 )
-from app.stores import C_NEW, ERASED, S_BATCHED, S_EXTRACTED, S_NEW, Etch, Signal, Stores
+from app.stores import (
+    C_NEW, E_APPROVED, ERASED, R_APPROVED, R_CANDIDATE, R_REJECTED, S_BATCHED, S_EXTRACTED,
+    S_NEW, Etch, Signal, Stores,
+)
 from app.worker import Pipeline, TickSummary
 
 
@@ -110,9 +114,14 @@ def _etch_out(e: Etch, **override) -> EtchOut:
         value_entity_id=e.value_entity_id, details=e.details,
         evidence=e.evidence or None, values=e.values,
         claim_ids=e.claim_ids, source_ids=e.source_ids,
+        state=e.state or E_APPROVED,
         created_at=e.created_at, updated_at=e.updated_at)
     fields.update(override)
     return EtchOut(**fields)
+
+
+def _limited(access) -> bool:
+    return access is not None and not access.unrestricted
 
 
 def _claim_out(c) -> ClaimOut:
@@ -141,7 +150,20 @@ def parse_timestamp(value: str | float | None) -> float | None:
             return None
 
 
-class MemoryService:
+class _Lazy:
+    """A model-backed helper built on first use, so everything that needs no
+    model (folding agreed facts, training, review) works without an LLM key."""
+
+    def __init__(self, build) -> None:
+        self._build, self._built = build, None
+
+    def __getattr__(self, name):
+        if self._built is None:
+            self._built = self._build()
+        return getattr(self._built, name)
+
+
+class MemoryService(Governance):
     def __init__(
         self,
         embedder: EmbeddingProvider | None = None,
@@ -158,6 +180,7 @@ class MemoryService:
         # (only extract/fold need them).
         self._extractor = extractor
         self._resolver = resolver
+        self._extractor_given = extractor is not None
         self._pipeline: Pipeline | None = None
         if extractor is not None and resolver is not None:
             self._pipeline = Pipeline(self.stores, self.embedder, extractor, resolver,
@@ -167,7 +190,7 @@ class MemoryService:
 
     def remember(self, data, source, scope, extract_mode="deferred",
                  metadata=None, occurred_at=None, context=None, context_parent=None,
-                 source_record_id=None, actor=None):
+                 source_record_id=None, actor=None, capture: str = "remember"):
         """Deposit a raw signal.
 
         `occurred_at` declares when the content actually happened (ISO-8601 or
@@ -201,9 +224,14 @@ class MemoryService:
         now = time.time()
         ttl = settings.signal_ttl_seconds
         declared = parse_timestamp(occurred_at) or 0.0
+        metadata = dict(metadata or {})
+        if capture == "record":
+            # Passive capture: never shown raw to other readers, and a fact only
+            # such signals support waits for review (see Pipeline._recorded_only).
+            metadata["capture"] = "record"
         sig = Signal(
             id=sig_id, content=data, source=source, scope=scope,
-            metadata=metadata or {}, embedding=self.embedder.embed_one(data),
+            metadata=metadata, embedding=self.embedder.embed_one(data),
             created_at=now, occurred_at=declared,
             expires_at=(now + ttl if ttl > 0 else 0.0),
             status=S_NEW, extract_mode=extract_mode, canonical_id=None,
@@ -222,7 +250,7 @@ class MemoryService:
                include_signals=True, as_of=None,
                as_of_basis: str = "ingest", quotes: str = "full",
                writers: list[str] | None = None,
-               include_etches: bool = True) -> list[RecallResult]:
+               include_etches: bool = True, access=None) -> list[RecallResult]:
         """Beliefs closest to `query`, blended with raw signals when `include_signals`.
 
         `include_etches=False` searches raw signals only (with `source`, the texts one
@@ -234,15 +262,23 @@ class MemoryService:
             # provenance; never surface them through retrieval.
             include_signals = False
         scope = _scopes(scope)
+        if access is not None:
+            scope = access.narrow(scope)
         qvec = self.embedder.embed_one(query)
         as_of_ts = self._parse_as_of(as_of)
 
         writers = _as_list(writers) if writers is not None else None
         results: dict[str, RecallResult] = {}
-        # With a writer filter, rank a wider pool so filtered-out beliefs do not eat top_k.
-        pool = top_k if writers is None else min(top_k * 5, 200)
+        # With a writer or collection filter, rank a wider pool so filtered-out
+        # beliefs do not eat top_k.
+        pool = top_k if (writers is None and not _limited(access)) else min(top_k * 5, 200)
         candidates = (self.stores.right.search_etches(qvec, top_k=pool, scope=scope)
                       if include_etches else [])
+        if _limited(access):
+            etype = self._entity_types()
+            candidates = [h for h in candidates if access.allows(
+                h.row.get("scope"), h.row.get("property"),
+                lambda h=h: etype(h.row.get("entity_id")))]
         partial = [] if writers is None else [
             e for e in (self.stores.right.get_etch(h.id) for h in candidates
                         if not _readable(h.row.get("source"), writers)
@@ -294,13 +330,39 @@ class MemoryService:
             for h in self.stores.left.search_signals(qvec, top_k=top_k, scope=scope, source=source):
                 if writers is not None and h.row.get("source") not in writers:
                     continue
+                if access is not None and not access.signal_ok(
+                        h.row.get("scope"), h.row.get("source"), h.row.get("metadata")):
+                    continue
                 results[h.id] = RecallResult(
                     id=h.id, content=h.content,
                     score=settings.recall_signal_weight * h.similarity, origin="signal",
                     source=h.row.get("source"), scope=h.row.get("scope"),
                     created_at=h.row.get("created_at", 0.0))
 
+        self._tag(results.values())
         return sorted(results.values(), key=lambda r: r.score, reverse=True)[:top_k]
+
+    def _entity_types(self):
+        """entity id → type, looked up once per call (collections may filter on it)."""
+        seen: dict[str, str | None] = {}
+
+        def of(entity_id: str | None) -> str | None:
+            if not entity_id:
+                return None
+            if entity_id not in seen:
+                ent = self.stores.right.get_entity(entity_id)
+                seen[entity_id] = ent.type if ent else None
+            return seen[entity_id]
+        return of
+
+    def _tag(self, beliefs) -> None:
+        """Set `kind` (fact | instruction | experience) on beliefs, from the
+        vocabulary in force now."""
+        from app.ext import load_extensions
+        registry = load_extensions()
+        for b in beliefs:
+            if getattr(b, "property", None):
+                b.kind = registry.kind_of(b.property)
 
     # ── sleep (manual tick) ──────────────────────────────────────────────────
 
@@ -330,7 +392,8 @@ class MemoryService:
                status: str | None = None,
                min_confidence: float | None = None,
                limit: int = ETCHES_DEFAULT_LIMIT, offset: int = 0,
-               writers: list[str] | None = None) -> EtchListResponse:
+               writers: list[str] | None = None, access=None,
+               include_deprecated: bool = False) -> EtchListResponse:
         """Every belief matching the filters, newest first, one page at a time.
 
         For "all incorrect_assumption beliefs in scope X": exhaustive where
@@ -339,17 +402,28 @@ class MemoryService:
         """
         limit = max(1, min(int(limit), ETCHES_MAX_LIMIT))
         offset = max(0, int(offset))
-        filters = dict(scope=_scopes(scope), properties=_as_list(property),
+        scope = _scopes(scope)
+        if access is not None:
+            scope = access.narrow(scope)
+        filters = dict(scope=scope, properties=_as_list(property),
                        entity_types=_as_list(entity_type), status=status or None,
-                       min_confidence=min_confidence)
-        if writers is None:
+                       min_confidence=min_confidence, include_deprecated=include_deprecated)
+        views: dict[str, set[str]] = {}
+        if writers is None and not _limited(access):
             rows, total = self.stores.right.list_etches(**filters, limit=limit, offset=offset)
         else:
-            # Filter by writer, then page: totals count only what the reader may see.
-            allowed = _as_list(writers) or []
+            # Filter by writer and collection, then page: totals count only what
+            # the reader may see.
             every, _ = self.stores.right.list_etches(**filters, limit=ETCHES_MAX_LIMIT * 10, offset=0)
-            views = self._views([e for e, _ in every if not _readable(e.source, allowed)], allowed)
-            every = [(e, t) for e, t in every if _readable(e.source, allowed) or e.id in views]
+            if _limited(access):
+                every = [(e, t) for e, t in every
+                         if access.allows(e.scope, e.property, lambda t=t: t)]
+            if writers is not None:
+                allowed = _as_list(writers) or []
+                views = self._views([e for e, _ in every if not _readable(e.source, allowed)],
+                                    allowed)
+                every = [(e, t) for e, t in every
+                         if _readable(e.source, allowed) or e.id in views]
             total, rows = len(every), every[offset:offset + limit]
         out = [ListedEtchOut(
             id=e.id, entity_name=e.entity_name, entity_type=etype, property=e.property,
@@ -357,12 +431,12 @@ class MemoryService:
             narrative=e.narrative, version=e.version, scope=e.scope, source=e.source,
             value_entity_id=e.value_entity_id, details=e.details,
             evidence=e.evidence or None, values=e.values,
-            claim_ids=e.claim_ids, source_ids=e.source_ids,
+            claim_ids=e.claim_ids, source_ids=e.source_ids, state=e.state or E_APPROVED,
             created_at=e.created_at, updated_at=e.updated_at) for e, etype in rows]
-        if writers is not None:
-            for item in out:
-                if item.id in views:
-                    _reduce(item, views[item.id])
+        self._tag(out)
+        for item in out:
+            if item.id in views:
+                _reduce(item, views[item.id])
         for (e, _), item in zip(rows, out):
             item.value_conflicts = self._value_conflicts(e.entity_id, e.property)
         return EtchListResponse(etches=out, count=len(out), total=total,
@@ -387,7 +461,7 @@ class MemoryService:
                property: str | list[str] | None = None, entity: str | None = None,
                q: str | None = None, limit: int = 100, offset: int = 0,
                active_only: bool = True,
-               writers: list[str] | None = None) -> ValueListResponse:
+               writers: list[str] | None = None, access=None) -> ValueListResponse:
         """Single values of properties compared by meaning (`match: meaning`).
 
         Without `q`: every value matching the filters, newest first ("all
@@ -397,9 +471,13 @@ class MemoryService:
         left, right = self.stores.left, self.stores.right
         limit = max(1, min(int(limit), ETCHES_MAX_LIMIT))
         offset = max(0, int(offset))
+        scope = _scopes(scope)
+        if access is not None:
+            scope = access.narrow(scope)
+        etype = self._entity_types()
         entity_id = None
         if entity:
-            found = self._resolve_refs(entity, None, _scopes(scope))
+            found = self._resolve_refs(entity, None, scope)
             if not found:
                 return ValueListResponse(limit=limit, offset=offset)
             entity_id = found[0].id
@@ -444,11 +522,17 @@ class MemoryService:
                 continue
             if allowed is not None and not set(ev.get("sources", ())) <= allowed:
                 continue
+            if _limited(access) and not access.allows(
+                    row["scope"], row["property"], lambda row=row: etype(row["entity_id"])):
+                continue
             conflicts = []
             for link in ctx["links"].get(row["id"], []):
                 other = right.get_value(link["other"])
                 if other is None:
                     continue
+                ow = ctx["weights"].get(other["value_norm"])
+                if active_only and not (ow is not None and _get(ow, "active", True)):
+                    continue            # held, rejected or retracted: not shown
                 oev = ctx["claims"].get(other["value_norm"], {})
                 conflicts.append(ValueTensionOut(
                     kind=link["kind"], value=other["value"], detail=oev.get("detail", ""),
@@ -484,7 +568,7 @@ class MemoryService:
              as_of_basis: str = "ingest",
              scope: str | list[str] | None = None,
              quotes: str = "full",
-             writers: list[str] | None = None) -> KnowledgeResponse | None:
+             writers: list[str] | None = None, access=None) -> KnowledgeResponse | None:
         """Every belief about one subject. `ref` is an entity id or a name.
 
         Exhaustive by construction: recall ranks by embedding distance and
@@ -492,6 +576,9 @@ class MemoryService:
         a fact that embeds poorly against the query would simply be missing,
         and the caller could not tell the difference between absent and unranked.
         """
+        scope = _scopes(scope)
+        if access is not None:
+            scope = access.narrow(scope)
         subjects = self._resolve_refs(ref, entity_type, scope)
         if not subjects:
             return None
@@ -501,7 +588,13 @@ class MemoryService:
         contested = 0
         writers = _as_list(writers) if writers is not None else None
         held = [e for subj in subjects
-                for e in self.stores.right.etches_for_entity(subj.id, scope=_scopes(scope))]
+                for e in self.stores.right.etches_for_entity(subj.id, scope=scope)]
+        if _limited(access):
+            types = {s.id: s.type for s in subjects}
+            held = [e for e in held if access.allows(
+                e.scope, e.property, lambda e=e: types.get(e.entity_id))]
+            if not held:
+                return None        # nothing this reader may see: the subject is unknown to it
         views = self._views([e for e in held if not _readable(e.source, writers)], writers)
         beliefs = [e for e in held if _readable(e.source, writers) or e.id in views]
         for e in beliefs:
@@ -530,6 +623,7 @@ class MemoryService:
                 _reduce(out[-1], views[e.id])
         self._attach_quotes(out, as_of_ts, as_of_basis, full=quotes == "full",
                             claim_ids={e.id: e.claim_ids for e in beliefs}, writers=writers)
+        self._tag(out)
         return KnowledgeResponse(
             entity=EntityOut(id=entity.id, name=entity.name, type=entity.type,
                              aliases=entity.aliases, scope=entity.scope),
@@ -620,7 +714,7 @@ class MemoryService:
     def associate(self, query: str, scope: str | list[str] | None = None, top_k: int = 5,
                   hops: int = 1, as_of: str | None = None,
                   min_score: float = 0.15,
-                  as_of_basis: str = "ingest") -> AssociateResponse:
+                  as_of_basis: str = "ingest", access=None) -> AssociateResponse:
         """What the memory holds for a phrase.
 
         Not a lookup of a thing you already named — the caller may not know
@@ -642,9 +736,12 @@ class MemoryService:
         anything.
         """
         scope = _scopes(scope)
+        if access is not None:
+            scope = access.narrow(scope)
+        etype = self._entity_types()
         seeds = [h for h in self.recall(query, scope=scope, top_k=top_k,
                                         include_signals=False, as_of=as_of,
-                                        as_of_basis=as_of_basis)
+                                        as_of_basis=as_of_basis, access=access)
                  if h.score >= min_score]
         nodes: dict[str, AssociateNode] = {}
         edges: list[EdgeOut] = []
@@ -659,7 +756,10 @@ class MemoryService:
                     node.score = score
                 node.hops = min(node.hops, hop)
                 return
-            facts = self.know(entity_id, as_of=as_of, as_of_basis=as_of_basis, scope=scope)
+            facts = self.know(entity_id, as_of=as_of, as_of_basis=as_of_basis, scope=scope,
+                              access=access)
+            if facts is None and _limited(access):
+                return                  # this reader may see nothing about it
             nodes[entity_id] = AssociateNode(
                 entity=EntityOut(id=ent.id, name=ent.name, type=ent.type,
                                  aliases=ent.aliases, scope=ent.scope),
@@ -675,25 +775,35 @@ class MemoryService:
                 for e in self.stores.right.etches_for_entity(entity_id, scope=scope):
                     if not e.value_entity_id:
                         continue
+                    if _limited(access) and not access.allows(
+                            e.scope, e.property, lambda e=e: etype(e.entity_id)):
+                        continue
                     target = self.stores.right.get_entity(e.value_entity_id)
                     if target is None:
+                        continue
+                    add(target.id, 1, nodes[entity_id].score, e.property)
+                    if target.id not in nodes:
                         continue
                     edges.append(EdgeOut(
                         etch_id=e.id, from_entity=entity_id, property=e.property,
                         to_entity=target.id, to_name=target.name, status=e.status,
                         confidence=e.confidence, direction="out"))
-                    add(target.id, 1, nodes[entity_id].score, e.property)
                 for e in self.stores.right.etches_referencing(entity_id):
-                    if not _in_scope(e.scope, scope):
+                    if not _in_scope(e.scope, scope) or e.state != E_APPROVED:
+                        continue
+                    if _limited(access) and not access.allows(
+                            e.scope, e.property, lambda e=e: etype(e.entity_id)):
                         continue
                     src = self.stores.right.get_entity(e.entity_id)
                     if src is None:
+                        continue
+                    add(src.id, 1, nodes[entity_id].score, e.property)
+                    if src.id not in nodes:
                         continue
                     edges.append(EdgeOut(
                         etch_id=e.id, from_entity=src.id, property=e.property,
                         to_entity=entity_id, to_name=nodes[entity_id].entity.name,
                         status=e.status, confidence=e.confidence, direction="in"))
-                    add(src.id, 1, nodes[entity_id].score, e.property)
 
         ordered = sorted(nodes.values(), key=lambda n: (n.hops, -n.score))
         contested = sum(1 for n in ordered for e in n.etches if e.status == "contested")
@@ -843,6 +953,7 @@ class MemoryService:
             left.replace_claim_evidence(c.id, remaining, sources)
             report.claims_updated += 1
         report.claims_deleted = left.delete_claims(sorted(delete_claims))
+        right.delete_reviews(sorted(delete_claims))
         report.signals_deleted = left.delete_signals(sorted(doomed))
 
         # Values compared by meaning: a value no claim states any more leaves the
@@ -895,6 +1006,7 @@ class MemoryService:
                 report.versions_deleted += right.delete_etch(e.id)
                 report.etches_deleted += 1
             right.delete_entity(subj.id)
+            right.delete_activity_for(f"{subj.id}::")
 
         if refold:
             report.refold = "pending"
@@ -929,6 +1041,7 @@ class MemoryService:
             "values": self.stores.right.count_values(),
             "values_merged": self.stores.right.count_value_merges(),
             "value_conflicts": self.stores.right.count_value_links(("conflict",)),
+            "held_for_review": self.stores.right.count_reviews(R_CANDIDATE),
             "sources_without_trust": self._sources_without_trust(),
         }
 
@@ -944,10 +1057,12 @@ class MemoryService:
 
     def _get_pipeline(self) -> Pipeline:
         if self._pipeline is None:
-            self._extractor = self._extractor or build_claim_extractor()
-            self._resolver = self._resolver or build_conflict_resolver()
-            self._pipeline = Pipeline(self.stores, self.embedder, self._extractor,
-                                      self._resolver, judge=self._judge)
+            self._extractor = self._extractor or _Lazy(build_claim_extractor)
+            self._resolver = self._resolver or _Lazy(build_conflict_resolver)
+            self._pipeline = Pipeline(
+                self.stores, self.embedder, self._extractor, self._resolver, judge=self._judge,
+                extractor_factory=(None if self._extractor_given
+                                   else lambda: _Lazy(build_claim_extractor)))
         return self._pipeline
 
     @staticmethod

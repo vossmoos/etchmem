@@ -56,6 +56,30 @@ class Settings(BaseSettings):
     # the core (entity, property, value) triple. Missing folder = no extensions.
     ext_dir: str = "./ext"
 
+    # ── Configuration stream ───────────────────────────────────────────────
+    # Everything that changes day to day lives OUTSIDE the image, in one folder:
+    #     <config_dir>/ext/*.yaml        vocabulary: properties, kinds, entities, trust
+    #     <config_dir>/collections.yaml  saved views of knowledge (scopes x kinds)
+    #     <config_dir>/agents.yaml       per agent: what it reads, where it writes
+    # etchmem follows the folder and reloads it without a restart. When the folder
+    # does not exist, only `ext_dir` is read (as before 0.6) and there are no
+    # collections or agents.
+    config_dir: str = "./config"
+    # Optional: fill that folder from a Git repository (GitHub or any remote).
+    # etchmem clones it into <data_dir>/config-repo and pulls every
+    # `config_sync_seconds`. `config_repo_path` is the folder inside the repo,
+    # `config_token` a read-only token for a private HTTPS repo.
+    config_repo: str = ""
+    config_ref: str = "main"
+    config_repo_path: str = ""
+    config_token: str = ""
+    config_sync_seconds: float = 60.0
+
+    # ── Passive capture ────────────────────────────────────────────────────
+    # A fact that only `record` deposits support (nobody said "remember this")
+    # waits in the review inbox until this many signals state it. 1 = no wait.
+    record_min_signals: int = 2
+
     # ── Stage 1: signal dedup (batch) ──────────────────────────────────────
     # Cosine DISTANCE below which two raw signals are treated as duplicates
     # and collapsed onto one canonical representative (provenance preserved).
@@ -272,6 +296,13 @@ _ENV_ALIASES = {
     "api_key": "ETCHMEM_API_KEY",
     "data_dir": "ETCHMEM_DATA_DIR",
     "ext_dir": "ETCHMEM_EXT_DIR",
+    "config_dir": "ETCHMEM_CONFIG_DIR",
+    "config_repo": "ETCHMEM_CONFIG_REPO",
+    "config_ref": "ETCHMEM_CONFIG_REF",
+    "config_repo_path": "ETCHMEM_CONFIG_REPO_PATH",
+    "config_token": "ETCHMEM_CONFIG_TOKEN",
+    "config_sync_seconds": "ETCHMEM_CONFIG_SYNC_SECONDS",
+    "record_min_signals": "ETCHMEM_RECORD_MIN_SIGNALS",
     "signal_dedup_distance": "ETCHMEM_SIGNAL_DEDUP_DISTANCE",
     "dedup_max_time_gap_seconds": "ETCHMEM_DEDUP_MAX_TIME_GAP_SECONDS",
     "occurred_at_precedence": "ETCHMEM_OCCURRED_AT_PRECEDENCE",

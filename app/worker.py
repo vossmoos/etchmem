@@ -36,8 +36,10 @@ from app.hashing import claim_hash
 from app.stores import (
     C_NEW, C_CONSOLIDATED, S_BATCHED, S_EXTRACTED, S_NEW,
     Claim, Etch, Stores, pair_sig, value_id,
+    E_DEPRECATED, R_APPROVED, R_CANDIDATE, R_REJECTED,
 )
 from app.text import clamp_text, normalize_entity_name, normalize_value, value_wording
+from app.ext import REVIEW_REQUIRED
 
 log = logging.getLogger("etchmem.worker")
 
@@ -58,6 +60,7 @@ class TickSummary:
     values_matched: int = 0          # values found by meaning to restate a known one
     claims_not_reinforcing: int = 0  # reinforce-only source, no known value to add to
     reverse_retired: int = 0         # reverse beliefs retired when their fact changed
+    claims_held: int = 0             # values held for review instead of being used
     # How subjects were identified this tick — see entities.ResolutionStats.
     entities: dict[str, int] = field(default_factory=dict)
 
@@ -144,6 +147,7 @@ class Pipeline:
         extractor: ClaimExtractor,
         resolver: ConflictResolver,
         judge=None,
+        extractor_factory=None,
     ) -> None:
         self._s = stores
         self._embed = embedder
@@ -153,8 +157,34 @@ class Pipeline:
         self._registry = load_extensions()
         self._entities = EntityResolver(stores.right, embedder, self._registry)
         self._judge = judge
+        self._judge_injected = judge is not None
+        # Rebuilds the extractor when the vocabulary changes (its prompt carries
+        # the declared properties). None = the extractor was given, keep it.
+        self._extractor_factory = extractor_factory
         # One writer at a time: a tick and a consolidation run never interleave.
         self.write_lock = threading.RLock()
+
+    def sync_config(self) -> bool:
+        """Take over a changed vocabulary (the configuration stream reloaded).
+        True when something changed."""
+        from app.configstream import stream
+        registry = stream.current().registry
+        if registry is self._registry:
+            return False
+        with self.write_lock:
+            self._registry = registry
+            settings.ext_multi_values = frozenset(registry.multi_properties())
+            self._entities = EntityResolver(self._s.right, self._embed, registry)
+            if not self._judge_injected:
+                self._judge = None
+            if self._extractor_factory is not None:
+                try:
+                    self._extractor = self._extractor_factory()
+                except Exception:
+                    log.exception("could not rebuild the extractor for the new vocabulary")
+        log.info("vocabulary reloaded: %d properties, %d subject types, %d sources",
+                 len(registry.specs), len(registry.entities), len(registry.sources))
+        return True
 
     @property
     def registry(self):
@@ -180,6 +210,7 @@ class Pipeline:
 
     def run_once(self) -> TickSummary:
         summary = TickSummary()
+        self.sync_config()
         with self.write_lock:
             self.batch_pass(summary)
             self.extract_pass(summary)
@@ -722,6 +753,144 @@ class Pipeline:
         with self.write_lock:
             self._fold_pass(summary)
 
+    # ── review: which values are in force ────────────────────────────────────
+
+    def _in_force(self, entity_id: str, prop: str, claims: list[Claim],
+                  existing: Etch | None, summary: TickSummary) -> list[Claim]:
+        """The claims a belief is built from.
+
+        Most properties use every claim (`review: auto`, the default), and this
+        returns them untouched. Where a property requires review, or sets a
+        threshold, or a value rests only on passively recorded signals, a claim
+        is in force when one of these holds:
+
+          - a person approved it, or a source that may approve states it
+            (a maintainer training in the UI, a source declared `approves`);
+          - it was in force before (a tightened policy never withdraws
+            knowledge; only a rejection does);
+          - its property is `review: auto` and its evidence meets the threshold.
+
+        Anything else is held as a candidate for the inbox. A rejected claim
+        stays out for good: the same value arriving again, in any wording a
+        `match: meaning` property maps onto it, is still that claim.
+        """
+        right = self._s.right
+        policy = self._registry.review_policy(prop)
+        reviews = right.reviews_for_pair(entity_id, prop)
+        recorded = self._recorded_only(claims)
+        if not policy.gated and not reviews and not recorded:
+            return claims
+        before = set(existing.claim_ids) if existing is not None else set()
+        scope = claims[0].scope
+        out: list[Claim] = []
+        for c in claims:
+            review = reviews.get(c.id)
+            state = review["state"] if review else None
+            if state == R_REJECTED:
+                continue
+            if state == R_APPROVED:
+                out.append(c)
+                continue
+            usable = (any(self._registry.approves(src) for src in c.sources)
+                      or (state is None and c.id in before)
+                      or (policy.mode != REVIEW_REQUIRED and c.id not in recorded
+                          and len(set(c.sources)) >= policy.min_sources
+                          and len(c.evidence_signal_ids) >= policy.min_signals))
+            if usable:
+                if review is not None:
+                    right.set_review(c.id, entity_id=entity_id, prop=prop, scope=scope,
+                                     state=R_APPROVED, decided_by="auto")
+                out.append(c)
+            elif review is None:
+                right.set_review(c.id, entity_id=entity_id, prop=prop, scope=scope,
+                                 state=R_CANDIDATE)
+                summary.claims_held += 1
+        return out
+
+    def _recorded_only(self, claims: list[Claim]) -> set[str]:
+        """Claims that rest only on passively recorded signals, and on fewer of
+        them than `record_min_signals`: nobody asked for these to be remembered."""
+        need = settings.record_min_signals
+        if need <= 1:
+            return set()
+        short = [c for c in claims if 0 < len(c.evidence_signal_ids) < need]
+        if not short:
+            return set()
+        signals = {s.id: s for s in self._s.left.signals_by_ids(
+            sorted({sid for c in short for sid in c.evidence_signal_ids}))}
+        out: set[str] = set()
+        for c in short:
+            found = [signals[sid] for sid in c.evidence_signal_ids if sid in signals]
+            if found and all((s.metadata or {}).get("capture") == "record" for s in found):
+                out.add(c.id)
+        return out
+
+    def _deprecate(self, etch: Etch) -> None:
+        """No value of this belief is in force any more. It leaves recall and
+        every read, and keeps its history."""
+        now = time.time()
+        etch.state = E_DEPRECATED
+        etch.embedding = None
+        etch.version += 1
+        etch.updated_at = now
+        etch.values = [{**v, "active": False} for v in etch.values]
+        etch.narrative = (f"{etch.entity_name} — {etch.property.replace('_', ' ')}: "
+                          "no approved value.")
+        self._s.right.upsert_etch(etch)
+        self._s.right.add_version(etch.id, etch.version, etch.current_value, etch.status,
+                                  etch.confidence, etch.narrative, [], now, now,
+                                  etch.details, etch.evidence, etch.values)
+
+    # ── training: a person writes knowledge directly ─────────────────────────
+
+    def teach(self, *, scope: str, subject: str, subject_type: str, prop: str,
+              value: str, detail: str | None, source: str, actor: dict | None = None,
+              polarity: str = "asserted") -> dict:
+        """Write one value as stated, without an extraction model, and fold it.
+
+        The text is kept as a signal (so the belief has a quote and a provenance
+        like any other), the claim goes through the same identity, meaning
+        matching and gate as extracted ones, and `source` decides whether it is
+        in force at once (a maintainer is).
+        """
+        from app.agents import ExtractedClaim
+        from app.hashing import content_hash
+        from app.stores import Signal
+        self.sync_config()
+        with self.write_lock:
+            entity = self._entities.resolve(subject, subject_type, scope)
+            if entity is None:
+                raise ValueError(f"subject type {subject_type!r} is declared `ignore`")
+            now = time.time()
+            text = (detail or value).strip()
+            sig_id = content_hash("\x00".join((source, "train", scope, entity.id, prop, text)))
+            if self._s.right.is_erased(sig_id):
+                raise ValueError("this text was erased before and is refused")
+            self._s.left.add_signal(Signal(
+                id=sig_id, content=text, source=source, scope=scope,
+                metadata={"capture": "train", "property": prop, "label": value},
+                embedding=self._embed.embed_one(text), created_at=now, occurred_at=now,
+                status=S_EXTRACTED, canonical_id=sig_id, actor=dict(actor or {})))
+            rep = self._s.left.get_signal(sig_id)
+            summary = TickSummary()
+            ec = ExtractedClaim(entity_name=subject, entity_type=subject_type, property=prop,
+                                value=value, detail=detail or None, polarity=polarity,
+                                confidence=1.0)
+            self._write_claim(ec, entity, rep, [source], [sig_id], now, summary)
+            if self._registry.approves(source):
+                # Said again by someone who may approve: an earlier rejection or
+                # retirement of this very value no longer stands.
+                reviews = self._s.right.reviews_for_pair(entity.id, prop)
+                for c in self._s.left.claims_for_pair(entity.id, prop):
+                    if (c.status == C_NEW and source in c.sources
+                            and reviews.get(c.id, {}).get("state") == R_REJECTED):
+                        self._s.right.set_review(
+                            c.id, entity_id=entity.id, prop=prop, scope=c.scope,
+                            state=R_APPROVED, decided_by=source)
+            self._fold_pass(summary)
+        return {"signal_id": sig_id, "entity_id": entity.id, "etch_id": f"{entity.id}::{prop}",
+                "claims_written": summary.claims_written, "held": summary.claims_held}
+
     def _fold_pass(self, summary: TickSummary) -> None:
         pairs = list(self._s.left.pairs_with_new_claims())
         seen_pairs = set(pairs)
@@ -729,10 +898,21 @@ class Pipeline:
         while i < len(pairs):
             entity_id, prop = pairs[i]
             i += 1
-            claims = self._s.left.claims_for_pair(entity_id, prop)
-            if not claims:
+            held = self._s.left.claims_for_pair(entity_id, prop)
+            if not held:
                 continue
             summary.pairs_folded += 1
+            etch_id = f"{entity_id}::{prop}"
+            existing = self._s.right.get_etch(etch_id)
+            # Only values in force are folded. The rest wait in the review inbox
+            # (or were rejected), and what agents read stays as it was.
+            claims = self._in_force(entity_id, prop, held, existing, summary)
+            if not claims:
+                self._s.left.set_claims_status([c.id for c in held], C_CONSOLIDATED)
+                if existing is not None and existing.state != E_DEPRECATED:
+                    self._deprecate(existing)
+                    summary.etches_updated += 1
+                continue
             entity_name = claims[0].entity_name
             scope = claims[0].scope
             decision = route_and_resolve(
@@ -762,13 +942,12 @@ class Pipeline:
             if decision.policy == "retracted":
                 narrative += " No longer valid: retracted."
 
-            etch_id = f"{entity_id}::{prop}"
-            existing = self._s.right.get_etch(etch_id)
             now = time.time()
 
             if existing is None:
                 version, created_at, changed = 1, now, True
             elif (existing.current_value != value or existing.status != status
+                  or existing.state == E_DEPRECATED
                   or existing.details != details
                   or (existing.values and _active(existing.values) != _active(values))):
                 version, created_at, changed = existing.version + 1, existing.created_at, True
@@ -807,7 +986,7 @@ class Pipeline:
                 else:
                     summary.etches_updated += 1
 
-            self._s.left.set_claims_status([c.id for c in claims], C_CONSOLIDATED)
+            self._s.left.set_claims_status([c.id for c in held], C_CONSOLIDATED)
 
             if (existing is not None and changed and existing.current_value
                     and normalize_value(existing.current_value) != normalize_value(value)

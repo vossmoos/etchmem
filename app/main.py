@@ -1,64 +1,85 @@
 """
 FastAPI application for etchmem-server.
 
-The API lives under /v1 (the unprefixed paths below still answer, as before):
+The API lives under /v1 (the unprefixed paths below still answer, as before).
 
-  POST /v1/remember          — deposit a raw signal (source + scope; extract_mode)
-  POST /v1/recall            — semantic recall over etches (+ time-travel via as_of)
+For agents (an agent key, or an admin key):
+
+  POST /v1/remember          — deposit a raw signal (capture: remember | record)
+  POST /v1/recall            — semantic recall over beliefs (+ time-travel via as_of)
   POST /v1/associate         — beliefs for a phrase, their subjects, connected nodes
   GET  /v1/entity/{ref}/etches — every belief about one subject
-  GET  /v1/etches            — every etch matching filters (scope, property, entity_type...)
-  GET  /v1/values            — single values of `match: meaning` properties: list or search
+  GET  /v1/etches            — every belief matching filters (scope, property, kind...)
+  GET  /v1/values            — single values of `match: meaning` properties
+  GET  /v1/brief             — the complete instructions a reader may use, versioned
+  GET  /v1/whoami            — who this key is and what it may read and write
+  GET  /v1/health            — liveness + active config (never needs a key)
+
+For people and operations (an admin key or a UI token):
+
+  GET  /v1/catalogue         — how much is known per collection, scope, kind, property
+  GET  /v1/inbox             — what waits for review
+  POST /v1/review/{claim_id} — approve or reject one held value
+  POST /v1/retire            — take a value out of force
+  POST /v1/train             — write knowledge directly, as a maintainer
+  GET  /v1/changes           — belief changes since a point in time
+  GET  /v1/activity          — who trained, approved, rejected; which configuration loaded
+  GET  /v1/config            — the configuration in force (read-only)
+  POST /v1/config/reload     — pull the repository (if any) and re-read the folder now
   POST /v1/admin/consolidate — fold restated values, mark contradicting ones (dry run default)
   POST /v1/sleep             — run one worker tick now (batch → extract → fold)
   POST /v1/export            — dump all etches to JSON files
   POST /v1/forget            — erase a subject, source records or signals; returns a report
   GET  /v1/erasures          — erasure tombstones (no personal data)
   GET  /v1/stats             — queue depths + counts
-  GET  /v1/health            — liveness + active config (never needs a key)
   GET  /v1/etch/{id}/history — version timeline of one etch
   GET  /v1/etch/{id}/dossier — full provenance: etch + versions + claims + signals
-  GET  /ui                   — Etchmem Beliefs Explorer (single-page report UI)
+  GET  /v1/signal/{id}, /v1/context/{id}
+  GET  /ui                   — the console: knowledge, training, inbox, agents, config
+  GET  /explorer             — the Beliefs Explorer report page
 
-An MCP interface exposing the same reads and `remember` as tools is mounted at
-/v1/mcp and /mcp (streamable HTTP). Erasure is REST-only on purpose: an agent
-should not be able to delete memory by mistake.
+An MCP interface with the six agent tools (brief, recall, know, associate,
+remember, record) is mounted at /v1/mcp and /mcp (streamable HTTP). Everything
+else is REST-only on purpose: an agent should not be able to delete memory or
+run operations by mistake.
 
-When ETCHMEM_API_KEY is set, every call except /health (and the /ui page) needs
-`Authorization: Bearer <key>` or `X-API-Key: <key>`, on REST and MCP alike.
+Keys: see app/access.py. With no key of any kind set, etchmem is open.
 
 A single in-process WorkerLoop runs the pipeline on a cadence (no broker).
 """
 from __future__ import annotations
 
-import hmac
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 
-from app import __version__
+from app import __version__, access
 from app.config import settings
+from app.configstream import stream
 from app.schemas import (
     AssociateRequest, AssociateResponse, ConsolidateRequest, ConsolidateResponse,
     ContextResponse, DossierResponse, ValueListResponse,
     EtchListResponse, ExportResponse, ForgetRequest, ForgetResponse, HealthResponse,
     HistoryResponse, KnowledgeResponse, RecallRequest, RecallResponse, RememberRequest,
-    RememberResponse, SignalRecordResponse, SleepResponse, StatsResponse, VersionOut,
+    RememberResponse, RetireRequest, ReviewRequest, SignalRecordResponse, SleepResponse,
+    StatsResponse, TrainRequest, VersionOut,
 )
 from app.mcp_server import mcp as mcp_server
-from app.service import MemoryService
+from app.service import MemoryService, parse_timestamp
 from app.worker import WorkerLoop
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("etchmem")
 
 _service: MemoryService | None = None
 _worker: WorkerLoop | None = None
 
 API_PREFIX = "/v1"
-# Probes, and the Explorer page itself (it holds no data; its API calls carry the key).
-_OPEN_PATHS = {"/health", f"{API_PREFIX}/health", "/ui"}
+# Probes, and the UI pages themselves (they hold no data; their API calls carry the key).
+_OPEN_PATHS = {"/health", f"{API_PREFIX}/health", "/ui", "/explorer"}
 
 
 def get_service() -> MemoryService:
@@ -67,30 +88,71 @@ def get_service() -> MemoryService:
     return _service
 
 
+def _on_config(event: str, version: str, problems: list[str]) -> None:
+    """Keep a trace of every configuration that loaded or was refused."""
+    if _service is None:
+        return
+    try:
+        _service.stores.right.add_activity(
+            "config", f"config.{event}", version,
+            {"problems": problems[:20]} if problems else {})
+    except Exception:
+        log.exception("could not record the configuration event")
+
+
+async def _follow_config(stop: asyncio.Event) -> None:
+    """Pull the configuration repository on its cadence, and notice a changed
+    folder even when no request arrives."""
+    last_sync = 0.0
+    while not stop.is_set():
+        try:
+            now = asyncio.get_running_loop().time()
+            if settings.config_repo and now - last_sync >= max(5.0, settings.config_sync_seconds):
+                last_sync = now
+                await asyncio.to_thread(stream.sync_git)
+            else:
+                await asyncio.to_thread(stream.current)
+        except Exception:
+            log.exception("configuration check failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _service, _worker
+    if settings.config_repo:
+        await asyncio.to_thread(stream.sync_git)
     _service = MemoryService()
+    stream.on_change(_on_config)
+    snap = stream.current()
+    _on_config("loaded", snap.version, [])
     if settings.worker_enabled:
         _worker = WorkerLoop(_service.get_pipeline())
         _worker.start()
+    stop = asyncio.Event()
+    follower = asyncio.create_task(_follow_config(stop))
     async with mcp_server.session_manager.run():
         yield
+    stop.set()
+    await follower
     if _worker:
         await _worker.stop()
 
 
-class ApiKeyGuard:
-    """Pure ASGI middleware: when keys are configured, every HTTP request but
-    /health must carry one. Covers the mounted MCP app too. Read per request,
-    so changing ETCHMEM_API_KEY in tests or at runtime takes effect at once."""
+class KeyGuard:
+    """Pure ASGI middleware: identifies the caller of every HTTP request and
+    refuses one without a valid key (when any key is configured). Covers the
+    mounted MCP app too. Keys are read per request, so a changed environment
+    or configuration takes effect at once."""
 
     def __init__(self, app) -> None:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        keys = settings.api_keys
-        if scope["type"] != "http" or not keys or scope.get("path") in _OPEN_PATHS:
+        if scope["type"] != "http" or scope.get("path") in _OPEN_PATHS:
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers", [])}
@@ -98,34 +160,95 @@ class ApiKeyGuard:
         auth = headers.get("authorization", "")
         if not given and auth.lower().startswith("bearer "):
             given = auth[7:].strip()
-        if given and any(hmac.compare_digest(given, k) for k in keys):
-            return await self.app(scope, receive, send)
-        body = b'{"detail":"missing or invalid API key"}'
-        await send({"type": "http.response.start", "status": 401,
-                    "headers": [(b"content-type", b"application/json"),
-                                (b"www-authenticate", b"Bearer")]})
-        await send({"type": "http.response.body", "body": body})
+        as_agent = headers.get("x-etchmem-as-agent", "").strip() or None
+        principal = access.authenticate(given, as_agent)
+        if principal is None:
+            unknown = as_agent and access.authenticate(given) is not None
+            status = 404 if unknown else 401
+            detail = (f"no agent named {as_agent}" if unknown else "missing or invalid API key")
+            body = ('{"detail":"%s"}' % detail).encode()
+            await send({"type": "http.response.start", "status": status,
+                        "headers": [(b"content-type", b"application/json"),
+                                    (b"www-authenticate", b"Bearer")]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        token = access.set_current(principal)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            access.reset_current(token)
 
 
 app = FastAPI(
     title="etchmem-server",
     version=__version__,
-    summary="Enterprise memory OS: raw signals → claims → consolidated etches.",
+    summary="Governed knowledge for AI agents: raw signals → claims → reviewed, versioned beliefs.",
     lifespan=lifespan,
 )
-app.add_middleware(ApiKeyGuard)
+app.add_middleware(KeyGuard)
 
 router = APIRouter()
 
 
+# ── who is calling ───────────────────────────────────────────────────────────
+
+def _admin() -> access.Principal:
+    """The caller, who must be an admin or an operator."""
+    p = access.current()
+    if not p.is_admin:
+        raise HTTPException(status_code=403, detail="this key may not do that")
+    return p
+
+
+def _reader(collection=None, kind=None):
+    """The read filter for this caller. None = no filter (an admin who names no
+    collection and no kind sees everything, exactly as before 0.7)."""
+    p = access.current()
+    if p.is_admin and collection is None and kind is None:
+        return None
+    return access.access_for(p, collection, kind)
+
+
+def deposit_as(p: access.Principal, source: str | None, scope: str | None,
+               actor: dict | None) -> tuple[str, str, dict]:
+    """Where a deposit goes and who wrote it. An agent's deposits are pinned to
+    its own scope and writer name; what it sends for those is not trusted."""
+    actor = dict(actor or {})
+    if p.is_agent:
+        if p.preview:
+            raise HTTPException(status_code=403, detail="a preview is read-only")
+        a = p.agent
+        if not a.can_write:
+            raise HTTPException(status_code=403, detail=f"agent {a.name} may not write")
+        scope = scope if scope in a.write_scopes else a.write_scope
+        return a.write_source, scope, {**actor, "agent": a.name}
+    if not source or not scope:
+        raise HTTPException(status_code=422, detail="source and scope are required")
+    return source, scope, actor
+
+
+@router.get("/whoami")
+def whoami() -> dict:
+    """Who this key is, and what it may read and write."""
+    p = access.current()
+    out = {"kind": p.kind, "name": p.name, "preview": p.preview,
+           "config": stream.current().version}
+    if p.is_agent:
+        out.update(reads=list(p.agent.reads), writes=p.agent.to_dict()["writes"])
+    return out
+
+
+# ── agents: write ────────────────────────────────────────────────────────────
+
 @router.post("/remember", response_model=RememberResponse, status_code=202)
 def remember(req: RememberRequest) -> RememberResponse:
     svc = get_service()
+    source, scope, actor = deposit_as(access.current(), req.source, req.scope, req.actor)
     sig_id, stored, occurred_at = svc.remember(
-        data=req.data, source=req.source, scope=req.scope,
+        data=req.data, source=source, scope=scope,
         extract_mode=req.extract_mode, metadata=req.metadata,
         occurred_at=req.occurred_at, context=req.context, context_parent=req.context_parent,
-        source_record_id=req.source_record_id, actor=req.actor)
+        source_record_id=req.source_record_id, actor=actor, capture=req.capture)
     if stored:
         status, message = "new", "Accepted."
     elif svc.was_erased(sig_id):
@@ -137,13 +260,15 @@ def remember(req: RememberRequest) -> RememberResponse:
         occurred_at=occurred_at, occurred_at_declared=bool(occurred_at))
 
 
+# ── agents: read ─────────────────────────────────────────────────────────────
+
 @router.post("/recall", response_model=RecallResponse)
 def recall(req: RecallRequest) -> RecallResponse:
     results = get_service().recall(
         query=req.query, scope=req.scope, source=req.source, top_k=req.top_k,
         include_signals=req.include_signals, as_of=req.as_of,
         as_of_basis=req.as_of_basis, quotes=req.quotes, writers=req.writers,
-        include_etches=req.include_etches)
+        include_etches=req.include_etches, access=_reader(req.collection, req.kind))
     return RecallResponse(query=req.query, as_of=req.as_of, results=results)
 
 
@@ -153,7 +278,8 @@ def associate(req: AssociateRequest) -> AssociateResponse:
     full facts, and the nodes those subjects are connected to."""
     return get_service().associate(
         query=req.query, scope=req.scope, top_k=req.top_k, hops=req.hops,
-        as_of=req.as_of, min_score=req.min_score, as_of_basis=req.as_of_basis)
+        as_of=req.as_of, min_score=req.min_score, as_of_basis=req.as_of_basis,
+        access=_reader(req.collection))
 
 
 @router.get("/entity/{ref}/etches", response_model=KnowledgeResponse)
@@ -162,7 +288,8 @@ def know(ref: str, as_of: str | None = None,
          as_of_basis: str = "ingest",
          scope: list[str] | None = Query(default=None),
          quotes: Literal["ref", "full"] = "full",
-         writers: list[str] | None = Query(default=None)) -> KnowledgeResponse:
+         writers: list[str] | None = Query(default=None),
+         collection: list[str] | None = Query(default=None)) -> KnowledgeResponse:
     """Every belief about one subject — exhaustive, not similarity-ranked.
 
     `ref` is an entity id (`product_msm_0808`) or a surface name (`MSM-0808`,
@@ -174,7 +301,7 @@ def know(ref: str, as_of: str | None = None,
     """
     facts = get_service().know(ref, as_of=as_of, entity_type=entity_type,
                                as_of_basis=as_of_basis, scope=scope, quotes=quotes,
-                               writers=writers)
+                               writers=writers, access=_reader(collection))
     if facts is None:
         raise HTTPException(status_code=404, detail=f"no entity matching {ref!r}")
     return facts
@@ -187,16 +314,23 @@ def etches(scope: list[str] | None = Query(default=None),
            status: str | None = None,
            min_confidence: float | None = None,
            limit: int = 500, offset: int = 0,
-           writers: list[str] | None = Query(default=None)) -> EtchListResponse:
+           writers: list[str] | None = Query(default=None),
+           collection: list[str] | None = Query(default=None),
+           kind: list[str] | None = Query(default=None),
+           include_deprecated: bool = False) -> EtchListResponse:
     """Every belief matching the filters — exhaustive, not similarity-ranked.
 
-    `scope`, `property` and `entity_type` repeat (`?property=a&property=b`) or
-    take a comma-separated list. Newest first; page with `offset` until
-    `offset + count >= total`.
+    `scope`, `property`, `entity_type`, `collection` and `kind` repeat
+    (`?property=a&property=b`) or take a comma-separated list. Newest first;
+    page with `offset` until `offset + count >= total`.
     """
+    if include_deprecated:
+        _admin()
     return get_service().etches(scope=scope, property=property, entity_type=entity_type,
                                 status=status, min_confidence=min_confidence,
-                                limit=limit, offset=offset, writers=writers)
+                                limit=limit, offset=offset, writers=writers,
+                                access=_reader(collection, kind),
+                                include_deprecated=include_deprecated)
 
 
 @router.get("/values", response_model=ValueListResponse)
@@ -204,22 +338,145 @@ def values(scope: list[str] | None = Query(default=None),
            property: list[str] | None = Query(default=None),
            entity: str | None = None, q: str | None = None,
            limit: int = 100, offset: int = 0, active_only: bool = True,
-           writers: list[str] | None = Query(default=None)) -> ValueListResponse:
+           writers: list[str] | None = Query(default=None),
+           collection: list[str] | None = Query(default=None)) -> ValueListResponse:
     """Single values of properties compared by meaning (`match: meaning`).
 
     Without `q`: every value matching `scope` / `property` / `entity`, newest
     first. With `q`: the values closest in meaning to that text, within the
     same filters. Each value carries its evidence and what it contradicts.
     """
+    if not active_only:
+        _admin()                      # values not in force: held, rejected, retracted
     return get_service().values(scope=scope, property=property, entity=entity, q=q,
                                 limit=limit, offset=offset, active_only=active_only,
-                                writers=writers)
+                                writers=writers, access=_reader(collection))
 
+
+@router.get("/brief")
+def brief(collection: list[str] | None = Query(default=None),
+          kind: list[str] | None = Query(default=None),
+          scope: list[str] | None = Query(default=None),
+          subject: str | None = None) -> dict:
+    """The complete set of instructions the caller may use — exhaustive, not
+    ranked, approved values only — grouped by subject, with a `version` that
+    changes exactly when the content does and a `text` ready for a prompt.
+
+    `kind` defaults to `instruction`; add `experience` (or `fact`) to include
+    those. Load it at the start of a task; use `recall` for everything else."""
+    p = access.current()
+    kinds = access._names(kind) or ["instruction"]
+    reader = access.access_for(p, collection) if (p.is_agent or collection) else None
+    return get_service().brief(access=reader, kinds=tuple(kinds), scope=scope, subject=subject)
+
+
+@router.get("/catalogue")
+def catalogue(collection: list[str] | None = Query(default=None)) -> dict:
+    """How much is known: per collection, per scope, per kind and per property."""
+    return get_service().catalogue(access=_reader(collection))
+
+
+@router.get("/changes")
+def changes(since: str, limit: int = 200,
+            collection: list[str] | None = Query(default=None),
+            kind: list[str] | None = Query(default=None)) -> dict:
+    """Every belief change after `since` (ISO-8601 or epoch seconds), newest first."""
+    ts = parse_timestamp(since)
+    if ts is None:
+        raise HTTPException(status_code=422, detail="since: ISO-8601 time or epoch seconds")
+    return get_service().changes(ts, access=_reader(collection, kind),
+                                 limit=max(1, min(int(limit), 2000)))
+
+
+# ── people: review and training ──────────────────────────────────────────────
+
+@router.get("/inbox")
+def inbox(collection: list[str] | None = Query(default=None),
+          kind: list[str] | None = Query(default=None),
+          type: list[str] | None = Query(default=None),
+          limit: int = 200) -> dict:
+    """What waits for a person: held values (`candidate`), beliefs the gate could
+    not settle (`contested`), contradicting values (`conflict`), and beliefs
+    unchanged for too long (`stale`)."""
+    _admin()
+    return get_service().inbox(access=_reader(collection), kinds=access._names(kind),
+                               types=access._names(type), limit=limit)
+
+
+@router.post("/review/{claim_id}")
+def review(claim_id: str, req: ReviewRequest) -> dict:
+    """Approve or reject one held value (an inbox item of type `candidate`).
+    An approved value joins the belief at once; a rejected one stays out, also
+    when it is stated again."""
+    p = _admin()
+    out = get_service().review(claim_id, req.decision, by=p.actor, note=req.note)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"Unknown claim: {claim_id}")
+    return out
+
+
+@router.post("/retire")
+def retire(req: RetireRequest) -> dict:
+    """Take a value that is in force out of force. Its history stays."""
+    p = _admin()
+    out = get_service().retire(req.etch_id, req.value, by=p.actor, note=req.note)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"Unknown etch: {req.etch_id}")
+    return out
+
+
+@router.post("/train")
+def train(req: TrainRequest) -> dict:
+    """Write knowledge as a maintainer: in force at once, with your name on it.
+
+    `mode: direct` (default) stores one value of one property of one subject
+    exactly as given, with no model involved. `mode: text` deposits free text
+    that the pipeline reads like any other signal."""
+    p = _admin()
+    try:
+        return get_service().train(
+            scope=req.scope, by=p.actor, mode=req.mode, subject=req.subject,
+            subject_type=req.subject_type, property=req.property, value=req.value,
+            text=req.text, context=req.context)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.get("/activity")
+def activity(limit: int = 200, offset: int = 0) -> dict:
+    """Who trained, approved, rejected or retired what, and which configuration
+    loaded or was refused. Ids and counts only, no knowledge text."""
+    _admin()
+    return get_service().activity(limit=max(1, min(int(limit), 1000)), offset=max(0, offset))
+
+
+@router.get("/config")
+def config() -> dict:
+    """The configuration in force: its version and source, collections, agents
+    (never their keys), vocabulary. Read-only: change it in the folder or the
+    repository."""
+    _admin()
+    return get_service().config_info()
+
+
+@router.post("/config/reload")
+def config_reload() -> dict:
+    """Pull the configuration repository (when one is set) and re-read the
+    folder now, instead of waiting for the next check."""
+    _admin()
+    if settings.config_repo:
+        stream.sync_git()
+    stream.reload()
+    return stream.status()
+
+
+# ── operations ───────────────────────────────────────────────────────────────
 
 @router.post("/admin/consolidate", response_model=ConsolidateResponse)
 def consolidate(req: ConsolidateRequest | None = None) -> ConsolidateResponse:
     """Fold restatements among values compared by meaning and mark the ones that
     contradict. A dry run by default: it reports what it would do."""
+    _admin()
     req = req or ConsolidateRequest()
     try:
         return ConsolidateResponse(**get_service().consolidate(
@@ -231,6 +488,7 @@ def consolidate(req: ConsolidateRequest | None = None) -> ConsolidateResponse:
 
 @router.post("/sleep", response_model=SleepResponse)
 def sleep() -> SleepResponse:
+    _admin()
     try:
         return SleepResponse(**get_service().sleep())
     except Exception as exc:
@@ -239,6 +497,7 @@ def sleep() -> SleepResponse:
 
 @router.post("/export", response_model=ExportResponse)
 def export() -> ExportResponse:
+    _admin()
     export_dir, etches = get_service().export()
     return ExportResponse(export_dir=export_dir, count=len(etches), etches=etches)
 
@@ -250,6 +509,7 @@ def forget(req: ForgetRequest) -> ForgetResponse:
     Returns the erasure report, which is also kept as a tombstone without
     personal data. Beliefs that lost only part of their evidence are blanked
     at once and re-consolidated from what remains."""
+    _admin()
     if not (req.entity or req.source_record_ids or req.signal_ids):
         raise HTTPException(status_code=422,
                             detail="give entity, source_record_ids or signal_ids")
@@ -262,11 +522,13 @@ def forget(req: ForgetRequest) -> ForgetResponse:
 @router.get("/erasures")
 def erasures() -> dict:
     """Every erasure performed: id, time, reason and counts. No personal data."""
+    _admin()
     return {"erasures": get_service().stores.right.erasures()}
 
 
 @router.get("/etch/{etch_id:path}/history", response_model=HistoryResponse)
 def history(etch_id: str, writers: list[str] | None = Query(default=None)) -> HistoryResponse:
+    _admin()
     versions = get_service().history(etch_id, writers=writers)
     if versions is None:
         raise HTTPException(status_code=404, detail=f"Unknown etch: {etch_id}")
@@ -275,6 +537,7 @@ def history(etch_id: str, writers: list[str] | None = Query(default=None)) -> Hi
 
 @router.get("/etch/{etch_id:path}/dossier", response_model=DossierResponse)
 def dossier(etch_id: str, writers: list[str] | None = Query(default=None)) -> DossierResponse:
+    _admin()
     d = get_service().dossier(etch_id, writers=writers)
     if d is None:
         raise HTTPException(status_code=404, detail=f"Unknown etch: {etch_id}")
@@ -283,6 +546,7 @@ def dossier(etch_id: str, writers: list[str] | None = Query(default=None)) -> Do
 
 @router.get("/signal/{signal_id}", response_model=SignalRecordResponse)
 def signal(signal_id: str) -> SignalRecordResponse:
+    _admin()
     s = get_service().signal(signal_id)
     if s is None:
         raise HTTPException(status_code=404, detail=f"Unknown signal: {signal_id}")
@@ -291,24 +555,28 @@ def signal(signal_id: str) -> SignalRecordResponse:
 
 @router.get("/context/{context_id:path}", response_model=ContextResponse)
 def context(context_id: str) -> ContextResponse:
+    _admin()
     return get_service().context(context_id)
 
 
 @router.get("/stats", response_model=StatsResponse)
 def stats() -> StatsResponse:
+    _admin()
     return StatsResponse(**get_service().stats())
 
 
 @router.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     svc = get_service()
+    snap = stream.current()
     return HealthResponse(
         status="ok", version=__version__,
         embedding_provider=svc.embedder.name, embedding_dim=svc.embedder.dim,
         claim_model=settings.claim_model, etch_model=settings.etch_model,
         worker_enabled=settings.worker_enabled,
         claims_anonymization=settings.claims_anonymization,
-        database=svc.stores.engine, auth=bool(settings.api_keys))
+        database=svc.stores.engine, auth=access.auth_required(),
+        config=snap.version, config_mode=snap.mode, config_error=list(stream.error))
 
 
 # The versioned API, and the original unprefixed paths for existing clients.
@@ -316,17 +584,21 @@ app.include_router(router, prefix=API_PREFIX)
 app.include_router(router, include_in_schema=False)
 
 
-# ── Etchmem Beliefs Explorer (single static page; print-to-PDF for export) ──
+# ── UI: the console and the Beliefs Explorer (static pages; they hold no data) ──
 if settings.ui_enabled:
     from pathlib import Path
 
     from fastapi.responses import FileResponse
 
-    _UI_PAGE = Path(__file__).parent / "static" / "explorer.html"
+    _STATIC = Path(__file__).parent / "static"
 
     @app.get("/ui", include_in_schema=False)
     def ui() -> FileResponse:
-        return FileResponse(_UI_PAGE, media_type="text/html")
+        return FileResponse(_STATIC / "console.html", media_type="text/html")
+
+    @app.get("/explorer", include_in_schema=False)
+    def explorer() -> FileResponse:
+        return FileResponse(_STATIC / "explorer.html", media_type="text/html")
 
 
 # MCP interface (tools over streamable HTTP) — one process, both protocols.
