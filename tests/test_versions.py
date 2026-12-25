@@ -50,6 +50,24 @@ def test_a_scope_gets_a_version_when_its_published_knowledge_changes(svc):
         "sales": 2, "support-eu": 1}
 
 
+def test_versions_since_a_time_and_the_version_to_compare_with(svc):
+    import time
+    say(svc, "Acme|tier|gold||2026-01-01", "chat")
+    say(svc, "Acme|owner|Anna||2026-01-01", "chat")
+    time.sleep(0.05); cut = time.time(); time.sleep(0.05)
+    say(svc, "Acme|tier|platinum||2026-02-01", "mail")
+    say(svc, "Acme|fault|wrong ICP|CEO and CCO are targeted.|2026-02-02", "chat")
+    h = svc.scope_versions("sales", since=cut)
+    assert ([v["version"] for v in h["versions"]], h["base"], h["version"]) == ([4, 3], 2, 4)
+    # Everything since then, in one comparison; restoring the base undoes it.
+    assert svc.compare_versions("sales", h["base"])["count"] == 2
+    assert svc.restore_scope("sales", h["base"], by="dora")["beliefs"] == 2
+    assert belief(svc, "tier").current_value == "gold"
+    # Before anything was published the base is 0, and that can be restored to as well.
+    assert svc.scope_versions("sales", since=0.0)["base"] == 0
+    assert svc.scope_versions("sales", since=time.time() + 60)["versions"] == []
+
+
 def test_what_changes_in_one_action_is_one_version(svc):
     svc.remember("Acme|tier|gold||2026-01-01", "chat", "sales", extract_mode="immediate")
     svc.remember("Acme|owner|Anna||2026-01-01", "chat", "sales", extract_mode="immediate")

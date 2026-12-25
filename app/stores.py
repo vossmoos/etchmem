@@ -1485,11 +1485,20 @@ class RightStore:
             return int(self._x("SELECT coalesce(max(version), 0) FROM scope_versions "
                                "WHERE scope = ?", [scope]).fetchone()[0])
 
+    def scope_version_at(self, scope: str, at: float) -> int:
+        """The version of a scope that was current just before `at` (0 = none yet)."""
+        with self._lock:
+            return int(self._x("SELECT coalesce(max(version), 0) FROM scope_versions "
+                               "WHERE scope = ? AND created_at < ?", [scope, at]).fetchone()[0])
+
     def scope_versions(self, scope: str, *, after: int = 0, upto: int | None = None,
-                       limit: int = 100, newest_first: bool = True) -> list[dict[str, Any]]:
+                       limit: int = 100, newest_first: bool = True,
+                       since: float | None = None) -> list[dict[str, Any]]:
         clauses, params = ["scope = ?", "version > ?"], [scope, after]
         if upto is not None:
             clauses.append("version <= ?"); params.append(upto)
+        if since is not None:
+            clauses.append("created_at >= ?"); params.append(since)
         order = "DESC" if newest_first else "ASC"
         with self._lock:
             rows = self._x(

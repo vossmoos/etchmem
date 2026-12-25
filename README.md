@@ -328,11 +328,14 @@ badly. `version` names the version of each scope it was read from
 (`outreach@12`), so an agent can record which knowledge a run was based on;
 `digest` changes exactly when the content of this brief does.
 
-### Versions: what was published together
+### Versions: the numbered change log of a scope
 
-Knowledge is published or it is a draft, for everyone; there is no version an
-agent is pinned to. What exists is a **record**: each time the published
-knowledge of a scope changes, the scope gets its next number.
+Knowledge is published or it is a draft, for everyone. There are no releases
+and no version an agent is pinned to. What exists is a **change log**: each
+time the published knowledge of a scope changes, the scope gets its next
+number. A version is a point in that log, nothing anyone creates or names. It
+serves as a reference (`outreach@10`), a point to compare with and a point to
+return to.
 
 - **One step is one version.** A worker run, one published draft, one thing a
   person wrote, one restore: whatever changes in it is one version, with who
@@ -342,6 +345,10 @@ knowledge of a scope changes, the scope gets its next number.
   `GET /v1/versions?scope=sales` that scope's history.
 - `GET /v1/versions/diff?scope=sales&from=8&to=11` lists what differs: beliefs
   and list items added, changed and retired, each as it stood before and after.
+- `GET /v1/versions?scope=sales&since=2026-12-25T00:00` keeps the versions from
+  that time on and returns `base`, the version that was current just before
+  it. A diff from `base` is everything that changed since then; a restore to
+  `base` undoes it.
 - **Restore** publishes earlier content again as the next version
   (`POST /v1/versions/restore` for a scope, `POST /v1/etch/{id}/restore` for one
   belief or one item). Nothing is rewound and nothing in between is lost. What
@@ -1172,7 +1179,7 @@ existing clients).
 | `GET /activity` | Who trained, approved, rejected, retired or downloaded a report; which configuration loaded. |
 | `GET /config`, `POST /config/reload` | The configuration in force (read-only); re-read it now. |
 | `GET /health` | Liveness + active config (database engine, configuration version, whether a key is required). Never needs a key. |
-| `GET /ui` | **Console** — search, drafts, versions, usage, agents, configuration, activity. |
+| `GET /ui` | **Console** — search, drafts, changes, usage, agents, configuration, activity. |
 | `GET /explorer` | **Beliefs Explorer** — report UI with time-travel. |
 
 `recall`, `etches`, `values`, `know`, `associate` and `brief` take `collection`
@@ -1207,9 +1214,13 @@ accounts.
   whole subject, or everything the filters show, is decided in one action. The
   same page lists disputed beliefs and contradictions (keep one) and beliefs
   not confirmed lately (still valid, or retire).
-- **Versions** — per scope, every version with who published it and what it
-  added, changed and retired. A version is compared with the one before it or
-  with the current one, belief by belief; *Restore* publishes it again.
+- **Changes** — per scope, every change to what is published, with how it
+  came about and what it added, changed and retired. Set a date and time (or
+  *Today*, *Yesterday*, *7 days*) to get everything that changed since then as
+  one list, and undo all of it in one step. A single change is compared with
+  the state before it or with the current one, belief by belief; *Restore*
+  publishes that state again. The number of a change is the scope version
+  agents quote (`outreach@10`).
 - **Usage** — runs with their outcome, the version of the knowledge they read,
   and the beliefs they used; a belief that changed since is marked.
 - **Add knowledge** (on Search) — a person writes any property of any subject

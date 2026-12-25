@@ -337,7 +337,7 @@ const ICON = {
   agents: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 5a3.5 3.5 0 0 1 0 6.5M18 14.8c1.9.7 3.1 2.4 3.5 5.2"/>',
   config: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   activity: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
-  versions: '<path d="M12 3 3.5 7.5 12 12l8.5-4.5L12 3Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5M3.5 16.5 12 21l8.5-4.5"/>',
+  changes: '<path d="M12 3 3.5 7.5 12 12l8.5-4.5L12 3Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5M3.5 16.5 12 21l8.5-4.5"/>',
   usage: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   down: '<path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/>',
   back: '<path d="M19 12H5m0 0 6-6m-6 6 6 6"/>',
@@ -353,7 +353,7 @@ const S = { me: null, tab: "search", config: null, cat: null, inboxCount: 0,
             r: { type: "", q: "", src: "", wait: "", cap: 100, sel: null, checked: new Set(), items: [], counts: {}, total: 0, mode: "" },
             t: { agent: "", experience: false, pane: "write" },
             tr: { id: "", tab: "timeline", data: null },
-            v: { scope: "", sel: 0, mode: "this", scopes: [], hist: [], current: 0, diff: null },
+            v: { scope: "", sel: 0, mode: "this", scopes: [], hist: [], current: 0, diff: null, since: null, quick: "", base: null },
             u: { agent: "", outcome: "", data: null },
             brief: null };
 
@@ -412,7 +412,7 @@ async function refreshShared() {
   if (!S.t.agent && config.agents.length) S.t.agent = config.agents[0].name;
   renderNav();
 }
-const TABS = [["search", "Search"], ["review", "Drafts"], ["versions", "Versions"], ["usage", "Usage"],
+const TABS = [["search", "Search"], ["review", "Drafts"], ["changes", "Changes"], ["usage", "Usage"],
               null, ["agents", "Agents"], ["config", "Configuration"], ["activity", "Activity"]];
 function renderNav() {
   const cols = S.cat ? S.cat.collections.filter(c => c.name !== "all") : [];
@@ -668,7 +668,7 @@ function renderPeek() {
         <div class="ev-h">Version ${v.version}${v.version === e.version ? ` <span class="tag ok">current</span>` : ""}</div><div class="ev-x">${esc(v.current_value)}</div>
         ${told(v) ? `<div class="ev-x small">${esc(told(v))}</div>` : ""}
         ${v.version !== e.version && !isList(e) ? `<button class="btn sm" style="margin-top:8px" data-act="restore-belief" data-v="${v.version}">Restore this version</button>` : ""}</div>`).join("")}</div>
-      ${isList(e) ? `<p class="faint small" style="margin-top:4px">A list is restored item by item: open an item for its own versions, or restore the whole scope under Versions.</p>` : ""}`,
+      ${isList(e) ? `<p class="faint small" style="margin-top:4px">A list is restored item by item: open an item for its own versions, or undo changes to the whole scope under Changes.</p>` : ""}`,
     usage: () => !u ? `<p class="muted">Loading…</p>` : !u.total ? `<p class="muted">No run has reported using this ${isList(e) ? "list" : item ? "item" : "belief"}.</p>
         <p class="faint small" style="margin-top:6px">Agents report what they worked from with <span class="mono">report_usage</span>; a brief read with a run id is recorded by itself.</p>`
       : `<div class="stack"><div class="stats" style="grid-template-columns:repeat(${Math.min(4, 1 + Object.keys(u.summary.by_outcome).length)},1fr)">
@@ -1025,10 +1025,10 @@ async function viewConfig() {
       ${c.sources.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.trust ?? ""}</td><td>${s.approves ? "yes" : ""}</td></tr>`).join("")}
       <tr><td class="mono">maintainer:*</td><td></td><td>yes <span class="muted small">(what people write in this console)</span></td></tr></table></div></div>`;
 }
-// ── Versions: what was published together, compare, restore ──────────────
+// ── Changes: every change to what is published, by time; compare, undo ───
 const VACT = { consolidation: "validated automatically", approve: "draft published", reject: "draft discarded", retire: "retired",
-               train: "written", restore: "restored" };
-const who = v => v.by === "auto" ? "automatic" : v.by;
+               train: "written by a person", restore: "restored" };
+const vact = x => { const t = VACT[x.action] || x.action; return t.charAt(0).toUpperCase() + t.slice(1); };
 const counts = v => [v.added ? `<span class="cnt add" title="added">+${v.added}</span>` : "", v.changed ? `<span class="cnt chgd" title="changed">~${v.changed}</span>` : "",
                      v.retired ? `<span class="cnt ret" title="retired">−${v.retired}</span>` : ""].filter(Boolean).join(" ");
 async function viewVersions() {
@@ -1036,47 +1036,66 @@ async function viewVersions() {
   v.scopes = (await call("v1/versions")).scopes.filter(s => s.scope);
   if (!v.scopes.some(s => s.scope === v.scope)) { v.scope = v.scopes.length ? v.scopes[0].scope : ""; v.sel = 0; }
   if (!v.scope) {
-    $("#view").innerHTML = `<div class="stack"><div><h1>Versions</h1><p class="lede">Each time the published knowledge of a scope changes, the scope gets its next version.</p></div>
-      <div class="card empty"><b>No version yet</b>The first one appears when something is published.</div></div>`;
+    $("#view").innerHTML = `<div class="stack"><div><h1>Changes</h1><p class="lede">Every change to what is published, per scope.</p></div>
+      <div class="card empty"><b>No change yet</b>The first one appears when something is published.</div></div>`;
     return;
   }
-  const h = await call("v1/versions", { query: { scope: v.scope, limit: 300 } });
-  v.hist = h.versions; v.current = h.version;
-  if (!v.hist.some(x => x.version === v.sel)) v.sel = v.current;
+  const h = await call("v1/versions", { query: { scope: v.scope, limit: 300, since: v.since || "" } });
+  v.hist = h.versions; v.current = h.version; v.base = v.since ? h.base : null;
+  // With a time set, the page opens on everything since then; a version is opened by clicking it.
+  if (v.since && !v.hist.some(x => x.version === v.sel)) v.sel = 0;
+  if (!v.since && !v.hist.some(x => x.version === v.sel)) v.sel = v.current;
+  const local = t => { const d = new Date(t * 1000), p = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
   $("#view").innerHTML = `
-    <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Versions</h1>
-      <p class="lede">Each time the published knowledge of a scope changes, the scope gets its next version. What changes in one step is one version: a worker run, a published draft, something a person wrote. Agents always read the current one.</p></div></div>
+    <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Changes</h1>
+      <p class="lede">Every change to what is published, per scope, newest first. Set a time to see everything that changed since then in one list, and undo it if needed. Each change has a number (as in <span class="mono">${esc(v.scope)}@${v.current}</span>): the reference agents quote for the knowledge they read, and a point you can compare with or return to.</p></div></div>
     <div class="row" style="margin-bottom:12px">
       <select class="pill set" data-f="v-scope" aria-label="Scope">${v.scopes.map(s => `<option value="${esc(s.scope)}" ${s.scope === v.scope ? "selected" : ""}>${esc(s.scope)} · version ${s.version}</option>`).join("")}</select>
-      <span class="faint small">${plural(v.hist.length, "version")}${v.hist.length < v.current ? ` shown of ${v.current}` : ""}</span></div>
+      <span class="muted small">Changes since</span>
+      <input type="datetime-local" id="v-since" value="${v.since ? local(v.since) : ""}" style="width:210px" aria-label="Changes since">
+      <div class="seg">${[["today", "Today"], ["yesterday", "Yesterday"], ["week", "7 days"]].map(([k, n]) =>
+        `<button class="${v.quick === k ? "on" : ""}" data-act="v-quick" data-v="${k}">${n}</button>`).join("")}</div>
+      ${v.since ? `<button class="btn ghost sm" data-act="v-quick" data-v="">Show all</button>` : ""}
+      <span class="faint small right">${plural(v.hist.length, "change")}${v.since ? ` since then` : v.hist.length < v.current ? ` shown of ${v.current}` : ""}</span></div>
     <div class="rv"><div class="card q" id="v-list"></div><div id="v-detail"></div></div>`;
   await renderVersion();
 }
 async function renderVersion() {
-  const v = S.v, cur = v.hist.find(x => x.version === v.sel);
-  $("#v-list").innerHTML = v.hist.map(x => `<div class="vrow ${x.version === v.sel ? "on" : ""}" data-act="v-sel" data-v="${x.version}" tabindex="0" role="button">
+  const v = S.v, period = !!v.since && !v.sel, cur = v.hist.find(x => x.version === v.sel);
+  $("#v-list").innerHTML = (v.since ? `<div class="vrow ${period ? "on" : ""}" data-act="v-sel" data-v="0" tabindex="0" role="button">
+      <div class="num">all</div><div style="min-width:0"><div class="qi-h"><b>Everything since ${when(v.since)}</b></div>
+        <div class="row small faint" style="margin-top:2px;gap:8px"><span>${v.hist.length ? `versions ${v.base + 1} to ${v.current}, in one comparison` : "nothing changed"}</span></div></div></div>` : "")
+    + v.hist.map(x => `<div class="vrow ${x.version === v.sel ? "on" : ""}" data-act="v-sel" data-v="${x.version}" tabindex="0" role="button">
       <div class="num">v${x.version}</div>
-      <div style="min-width:0"><div class="qi-h"><b>${esc(who(x))}</b><span>${ago(x.at)}</span></div>
-        <div class="row small faint" style="margin-top:2px;gap:8px"><span>${esc(VACT[x.action] || x.action)}</span>${counts(x)}${x.version === v.current ? `<span class="tag ok">current</span>` : ""}</div>
+      <div style="min-width:0"><div class="qi-h"><b>${esc(vact(x))}</b><span title="${when(x.at)}">${ago(x.at)}</span></div>
+        <div class="row small faint" style="margin-top:2px;gap:8px"><span>${when(x.at)}</span>${counts(x)}${x.version === v.current ? `<span class="tag ok">current</span>` : ""}</div>
         ${x.note ? `<div class="qi-v" style="margin-top:2px">${esc(x.note)}</div>` : ""}</div></div>`).join("");
-  if (!cur) { $("#v-detail").innerHTML = ""; return; }
-  const latest = v.sel === v.current;
+  if (!cur && !period) { $("#v-detail").innerHTML = ""; return; }
+  const latest = !period && v.sel === v.current;
   if (latest) v.mode = "this";
-  const [from, to] = v.mode === "since" ? [v.sel, v.current] : [v.sel - 1, v.sel];
+  // What is compared, and the version a restore goes back to.
+  const [from, to] = period ? [v.base, v.current] : v.mode === "since" ? [v.sel, v.current] : [v.sel - 1, v.sel];
+  const back = period || v.mode === "since" || !latest ? (period ? v.base : v.sel) : null;
+  const key = `${v.scope}/${from}/${to}`;
   const d = v.diff = await call("v1/versions/diff", { query: { scope: v.scope, from, to } });
-  if (S.v.sel !== cur.version) return;                    // another version was chosen meanwhile
+  if (key !== `${S.v.scope}/${d.from}/${d.to}`) return;       // another one was chosen meanwhile
   const side = (x, cls, title) => x ? `<div class="side-card ${cls}"><h3>${title} · v${x.version}${x.in_force ? "" : " · retired"}</h3>${valueHtml({ value: x.value, detail: x.text }, "", false)}</div>`
                                     : `<div class="side-card"><h3>${title}</h3><p class="muted">Not published.</p></div>`;
   const TAGS = { added: ["Added", "ok"], changed: ["Changed", "instruction"], retired: ["Retired", "bad"] };
+  const canRestore = back !== null && back < v.current && (period ? d.count > 0 : true);
   $("#v-detail").innerHTML = `<div class="card">
     <div class="pad" style="border-bottom:1px solid var(--line)">
-      <div class="row"><h1 style="font-size:19px">${esc(v.scope)} · version ${cur.version}</h1>${latest ? `<span class="tag ok">current</span>` : ""}
+      ${period ? `<div class="row"><h1 style="font-size:19px">${esc(v.scope)} · changes since ${when(v.since)}</h1></div>
+          <p class="muted" style="margin-top:4px">${v.base ? `Version ${v.base} was current then` : "Nothing was published then"}; version ${v.current} is current now.</p>`
+        : `<div class="row"><h1 style="font-size:19px">${esc(v.scope)} · version ${cur.version}</h1>${latest ? `<span class="tag ok">current</span>` : ""}
         ${latest ? "" : `<div class="seg right"><button class="${v.mode === "this" ? "on" : ""}" data-act="v-mode" data-v="this">What it changed</button>
           <button class="${v.mode === "since" ? "on" : ""}" data-act="v-mode" data-v="since">Changed since</button></div>`}</div>
-      <p class="muted" style="margin-top:4px">${esc(VACT[cur.action] || cur.action)}${cur.by === "auto" ? "" : ` by ${esc(cur.by)}`} · ${when(cur.at)}</p>
-      ${cur.note ? `<p class="wrap" style="margin-top:6px">${esc(cur.note)}</p>` : ""}</div>
+      <p class="muted" style="margin-top:4px">${esc(vact(cur))} · ${when(cur.at)}</p>
+      ${cur.note ? `<p class="wrap" style="margin-top:6px">${esc(cur.note)}</p>` : ""}`}</div>
     <div class="pad" style="border-bottom:1px solid var(--line);padding-top:10px;padding-bottom:10px"><span class="muted small">${
-      v.mode === "since" ? `What differs between version ${from} and the current version ${to}. Restoring version ${from} undoes exactly this.` : `Compared with version ${from}.`}
+      period ? `Everything that differs between then and now, automatic changes included.`
+      : v.mode === "since" ? `What differs between version ${from} and the current version ${to}. Restoring version ${from} undoes exactly this.` : `Compared with version ${from}.`}
       ${d.count ? plural(d.count, "belief") + " differ" + (d.count === 1 ? "s" : "") + "." : ""}</span></div>
     ${d.changes.map(c => { const [name, cls] = TAGS[c.change]; const a = c.before, b = c.after;
       const ta = a ? (a.text || a.value) : "", tb = b ? (b.text || b.value) : "";
@@ -1087,19 +1106,19 @@ async function renderVersion() {
             ${ta !== tb ? `<p class="difftext small" style="margin-top:10px">${diffWords(ta, tb)}</p>` : ""}`
           : c.change === "added" ? `<div class="vs">${side(b, "new", "Published")}</div>`
           : `<div class="vs">${side(a, "", "Was published")}</div>`}</div>`; }).join("")
-      || `<div class="empty">${v.mode === "since" ? "Nothing differs: the scope says today what it said at this version." : "The published content did not change in this version."}</div>`}
-    ${latest ? "" : v.restoring ? `<div class="actbar"><input id="v-note" type="text" class="grow" style="min-width:220px" placeholder="Why restore? (optional, no personal data)" aria-label="Why restore">
-        <button class="btn primary" data-act="v-restore">Restore to version ${cur.version}</button><button class="btn" data-act="v-restoring" data-v="">Cancel</button></div>`
-      : `<div class="actbar"><button class="btn" data-act="v-restoring" data-v="1">Restore the scope to version ${cur.version}…</button>
-      <span class="faint small">Publishes again what version ${cur.version} said, as version ${v.current + 1}. Nothing is lost.</span></div>`}</div>`;
-  if (v.restoring && !latest) $("#v-note").focus();
+      || `<div class="empty">${period ? "Nothing changed since then." : v.mode === "since" ? "Nothing differs: the scope says today what it said at this version." : "The published content did not change in this version."}</div>`}
+    ${!canRestore ? "" : v.restoring ? `<div class="actbar"><input id="v-note" type="text" class="grow" style="min-width:220px" placeholder="Why restore? (optional, no personal data)" aria-label="Why restore">
+        <button class="btn primary" data-act="v-restore" data-v="${back}">${period ? "Undo these changes" : `Restore to version ${back}`}</button><button class="btn" data-act="v-restoring" data-v="">Cancel</button></div>`
+      : `<div class="actbar"><button class="btn" data-act="v-restoring" data-v="1">${period ? `Undo all changes since ${when(v.since)}…` : `Restore the scope to version ${back}…`}</button>
+      <span class="faint small">Publishes again what ${back ? `version ${back}` : "the empty scope"} said, as version ${v.current + 1}. Nothing is lost.</span></div>`}</div>`;
+  if (v.restoring && canRestore) $("#v-note").focus();
 }
-async function restoreScope() {
-  const v = S.v, note = $("#v-note") ? $("#v-note").value.trim() : "";
-  const d = await call("v1/versions/diff", { query: { scope: v.scope, from: v.sel } });
+async function restoreScope(el) {
+  const v = S.v, back = Number(el.dataset.v), note = $("#v-note") ? $("#v-note").value.trim() : "";
+  const d = await call("v1/versions/diff", { query: { scope: v.scope, from: back } });
   v.restoring = false;
   if (!d.count) { toast("Nothing to restore: the scope says today what it said then."); return renderVersion(); }
-  const out = await call("v1/versions/restore", { method: "POST", body: { scope: v.scope, version: v.sel, note: note || null } });
+  const out = await call("v1/versions/restore", { method: "POST", body: { scope: v.scope, version: back, note: note || null } });
   toast(out.failed.length ? `Restored ${out.beliefs}; ${out.failed.length} could not be restored.` : `Restored. ${v.scope} is now at version ${out.version}.`);
   v.sel = 0; await refreshShared(); await viewVersions();
 }
@@ -1147,7 +1166,7 @@ async function viewActivity() {
         || `<tr><td colspan="4" class="empty">Nothing yet.</td></tr>`}</table></div></div>`;
 }
 
-const VIEWS = { search: viewSearch, review: viewReview, versions: viewVersions, usage: viewUsage,
+const VIEWS = { search: viewSearch, review: viewReview, changes: viewVersions, usage: viewUsage,
                 agents: viewAgents, config: viewConfig, activity: viewActivity };
 
 // ── events ───────────────────────────────────────────────────────────────
@@ -1172,8 +1191,11 @@ const ACTIONS = {
   }),
   "v-sel": el => { S.v.sel = Number(el.dataset.v); S.v.restoring = false; guard(renderVersion); },
   "v-mode": el => { S.v.mode = el.dataset.v; S.v.restoring = false; guard(renderVersion); },
-  "v-restoring": el => { S.v.restoring = !!el.dataset.v; if (S.v.restoring) S.v.mode = "since"; guard(renderVersion); },
-  "v-restore": () => guard(restoreScope),
+  "v-restoring": el => { S.v.restoring = !!el.dataset.v; if (S.v.restoring && S.v.sel) S.v.mode = "since"; guard(renderVersion); },
+  "v-quick": el => { const k = el.dataset.v, d = new Date(); d.setHours(0, 0, 0, 0);
+    if (k === "yesterday") d.setDate(d.getDate() - 1); if (k === "week") d.setDate(d.getDate() - 6);
+    S.v.quick = k; S.v.since = k ? d.getTime() / 1000 : null; S.v.sel = 0; S.v.restoring = false; guard(viewVersions); },
+  "v-restore": el => guard(() => restoreScope(el)),
   report: el => guard(async () => { const m = el.closest("details"); if (m) m.open = false; await report(el.dataset.v, el.dataset.format); }),
   copy: el => navigator.clipboard.writeText(el.dataset.v === "brief" ? (S.brief.text || "") : el.dataset.v).then(() => toast("Copied."), () => toast("Copy is not available here.")),
   "s-kind": el => { S.s.kind = el.dataset.v; guard(runSearch); },
@@ -1250,9 +1272,11 @@ document.addEventListener("keydown", e => {
   }
 });
 document.addEventListener("change", e => {
+  if (e.target.id === "v-since") { const t = e.target.value ? new Date(e.target.value).getTime() / 1000 : null;
+    Object.assign(S.v, { since: Number.isFinite(t) ? t : null, quick: "", sel: 0, restoring: false }); return guard(viewVersions); }
   const f = e.target.dataset.f; if (!f) return;
   if (f === "r-src" || f === "r-wait") { S.r[f.slice(2)] = e.target.value; S.r.sel = null; return guard(viewReview); }
-  if (f === "v-scope") { S.v.scope = e.target.value; S.v.sel = 0; return guard(viewVersions); }
+  if (f === "v-scope") { S.v.scope = e.target.value; S.v.sel = 0; S.v.restoring = false; return guard(viewVersions); }
   if (f === "u-agent" || f === "u-outcome") { S.u[f.slice(2)] = e.target.value; return guard(viewUsage); }
   if (f === "collection") {
     if (e.target.value && !S.cat.collections.some(c => c.name === e.target.value)) return toast("No collection with that name.");

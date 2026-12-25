@@ -44,24 +44,30 @@ class Versions:
             return "retired"
         return "added" if c.get("previous") is None else "changed"
 
-    def scope_versions(self, scope: str | None = None, limit: int = 50) -> dict:
+    def scope_versions(self, scope: str | None = None, limit: int = 50,
+                       since: float | None = None) -> dict:
         """Without a scope: the current version of every scope. With one: its
         history, newest first, each version with who published it and how many
-        beliefs it added, changed or retired."""
+        beliefs it added, changed or retired. With `since`, only the versions
+        from that time on, and `base`: the version that was current just before
+        it, to compare with or restore to."""
         right = self.stores.right
         if scope is None:
             return {"scopes": [
                 {"scope": h["scope"], "version": h["version"], "at": h["created_at"],
                  "by": h["actor"], "action": h["action"]} for h in right.scope_heads()]}
         out = []
-        for v in right.scope_versions(scope, limit=limit):
+        for v in right.scope_versions(scope, limit=limit, since=since):
             counts = {"added": 0, "changed": 0, "retired": 0}
             for c in v["changes"]:
                 counts[self._kind_of_change(c)] += 1
             out.append({"version": v["version"], "at": v["created_at"], "by": v["actor"],
                         "action": v["action"], "note": v["note"],
                         "beliefs": len(v["changes"]), **counts})
-        return {"scope": scope, "version": right.scope_version(scope), "versions": out}
+        res = {"scope": scope, "version": right.scope_version(scope), "versions": out}
+        if since is not None:
+            res.update(since=since, base=right.scope_version_at(scope, since))
+        return res
 
     def _side(self, etch, history: dict[int, dict], version: int | None,
               out: bool) -> dict | None:

@@ -389,12 +389,19 @@ def brief(collection: list[str] | None = Query(default=None),
 # ── versions of what is published ────────────────────────────────────────────
 
 @router.get("/versions")
-def versions(scope: str | None = None, limit: int = 50) -> dict:
+def versions(scope: str | None = None, limit: int = 50, since: str | None = None) -> dict:
     """Without `scope`: the current version of every scope. With it: that
     scope's history, newest first. A scope gets its next version each time its
-    published knowledge changes; what changes in one action is one version."""
+    published knowledge changes; what changes in one action is one version.
+
+    `since` (ISO-8601 or epoch seconds) keeps the versions from that time on
+    and adds `base`, the version that was current just before it: `diff` from
+    `base` lists everything that changed since then, `restore` to it undoes it."""
     _admin()
-    return get_service().scope_versions(scope, limit=max(1, min(int(limit), 1000)))
+    ts = parse_timestamp(since) if since else None
+    if since and ts is None:
+        raise HTTPException(status_code=422, detail="since: ISO-8601 time or epoch seconds")
+    return get_service().scope_versions(scope, limit=max(1, min(int(limit), 1000)), since=ts)
 
 
 @router.get("/versions/diff")
