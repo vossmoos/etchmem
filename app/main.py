@@ -20,8 +20,8 @@ For people and operations (an admin key or a UI token):
   GET  /v1/catalogue         — how much is known per collection, scope, kind, property
   GET  /v1/inbox             — what waits for a person: drafts, disputes, stale beliefs
   POST /v1/review/{claim_id} — publish (approve) or discard (reject) one draft
-  GET  /v1/versions          — versions of what is published, per scope; /diff compares
-  POST /v1/versions/restore  — publish again what a scope said at an earlier version
+  GET  /v1/history           — every change to what a scope publishes; /diff compares
+  POST /v1/history/restore   — publish again what a scope said at an earlier point
   POST /v1/usage             — a run reports the beliefs it worked from and its outcome
   GET  /v1/usage             — runs and what each used
   POST /v1/retire            — take a value out of force
@@ -42,10 +42,11 @@ For people and operations (an admin key or a UI token):
   GET  /ui                   — the console: knowledge, training, inbox, agents, config
   GET  /explorer             — the Beliefs Explorer report page
 
-An MCP interface with the seven agent tools (brief, recall, know, associate,
-remember, record, report_usage) is mounted at /v1/mcp and /mcp (streamable HTTP). Everything
-else is REST-only on purpose: an agent should not be able to delete memory or
-run operations by mistake.
+An MCP interface is mounted at /v1/mcp and /mcp (streamable HTTP): the agent
+tools (brief, recall, know, associate, remember, record, report_usage) and
+every read REST has, the admin-only ones refused to agent keys. Whatever
+changes knowledge or runs an operation is REST-only on purpose: an agent
+should not be able to approve its own knowledge or delete memory.
 
 Keys: see app/access.py. With no key of any kind set, etchmem is open.
 
@@ -386,10 +387,10 @@ def brief(collection: list[str] | None = Query(default=None),
                                run_id=None if p.preview else run_id, agent=p.actor)
 
 
-# ── versions of what is published ────────────────────────────────────────────
+# ── history of what is published ─────────────────────────────────────────────
 
-@router.get("/versions")
-def versions(scope: str | None = None, limit: int = 50, since: str | None = None) -> dict:
+@router.get("/history")
+def history(scope: str | None = None, limit: int = 50, since: str | None = None) -> dict:
     """Without `scope`: the current version of every scope. With it: that
     scope's history, newest first. A scope gets its next version each time its
     published knowledge changes; what changes in one action is one version.
@@ -404,8 +405,8 @@ def versions(scope: str | None = None, limit: int = 50, since: str | None = None
     return get_service().scope_versions(scope, limit=max(1, min(int(limit), 1000)), since=ts)
 
 
-@router.get("/versions/diff")
-def versions_diff(scope: str, base: int = Query(..., alias="from", ge=0),
+@router.get("/history/diff")
+def history_diff(scope: str, base: int = Query(..., alias="from", ge=0),
                   head: int | None = Query(default=None, alias="to", ge=0)) -> dict:
     """What differs in a scope between two of its versions (`to` defaults to
     the current one): beliefs added, changed and retired, each as it stood
@@ -417,8 +418,8 @@ def versions_diff(scope: str, base: int = Query(..., alias="from", ge=0),
     return out
 
 
-@router.post("/versions/restore")
-def versions_restore(req: RestoreScopeRequest) -> dict:
+@router.post("/history/restore")
+def history_restore(req: RestoreScopeRequest) -> dict:
     """Publish again what a scope said at an earlier version. It becomes the
     next version; nothing in between is lost."""
     p = _admin()
@@ -481,7 +482,8 @@ def inbox(collection: list[str] | None = Query(default=None),
           limit: int = 200) -> dict:
     """What waits for a person: held values (`candidate`), beliefs the gate could
     not settle (`contested`), contradicting values (`conflict`), and beliefs
-    unchanged for too long (`stale`)."""
+    unchanged for too long (`stale`). `type=discarded` lists instead what was
+    discarded or retired, newest first, to decide again."""
     _admin()
     return get_service().inbox(access=_reader(collection), kinds=access._names(kind),
                                types=access._names(type), limit=limit)
@@ -491,9 +493,13 @@ def inbox(collection: list[str] | None = Query(default=None),
 def review(claim_id: str, req: ReviewRequest) -> dict:
     """Approve or reject one held value (an inbox item of type `candidate`).
     An approved value joins the belief at once; a rejected one stays out, also
-    when it is stated again."""
+    when it is stated again. A discarded one (inbox `type=discarded`) can be
+    approved after all, or moved back to the drafts with `reopen`."""
     p = _admin()
-    out = get_service().review(claim_id, req.decision, by=p.actor, note=req.note)
+    try:
+        out = get_service().review(claim_id, req.decision, by=p.actor, note=req.note)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     if out is None:
         raise HTTPException(status_code=404, detail=f"Unknown claim: {claim_id}")
     return out

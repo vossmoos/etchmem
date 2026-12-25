@@ -397,6 +397,57 @@ def test_a_discarded_value_is_reopened_after_enough_new_statements(svc):
     assert drafts(svc) == []
 
 
+def discarded(svc):
+    return svc.inbox(types=("discarded",))["items"]
+
+
+def test_a_discard_can_be_found_and_published_after_all(svc):
+    say(svc, "Beta|rule|use emojis|In every message.")
+    say(svc, "Beta|rule|be brief|At most five sentences.")
+    for d in drafts(svc):
+        svc.review(d["id"], "reject", by="anna", note="by mistake" if d["value"] == "be brief" else None)
+    assert drafts(svc) == [] and svc.inbox()["total"] == 0   # not among what waits
+    found = {i["value"]: i for i in discarded(svc)}
+    assert set(found) == {"use emojis", "be brief"}
+    item = found["be brief"]
+    assert (item["type"], item["discarded"]["note"], item["detail"]) == (
+        "discarded", "by mistake", "At most five sentences.")
+    assert item["discarded"]["at"] and item["quote"]["source"] == "chat"
+
+    before = svc.scope_versions("sales")["version"]
+    svc.review(item["id"], "approve", by="anna")
+    assert belief(svc, "rule", "Beta").current_value == "be brief"
+    assert [i["value"] for i in discarded(svc)] == ["use emojis"]
+    assert svc.scope_versions("sales")["version"] == before + 1
+
+
+def test_a_discard_can_be_moved_back_to_the_drafts(svc):
+    say(svc, "Beta|rule|use emojis|In every message.")
+    one = drafts(svc)[0]
+    svc.review(one["id"], "reject", by="anna", note="not our style")
+    before = svc.scope_versions("sales")["version"]
+    svc.review(one["id"], "reopen", by="anna")
+    back = drafts(svc)
+    assert [(d["id"], d["waiting_for"]) for d in back] == [(one["id"], "person")]
+    assert discarded(svc) == [] and belief(svc, "rule", "Beta") is None
+    assert svc.scope_versions("sales")["version"] == before   # nothing published changed
+    # Nothing but a person moves it from here, and only a discard can be moved back.
+    assert say(svc, "Beta|rule|use emojis|In every message. #1")["claims_held"] == 0
+    assert len(drafts(svc)) == 1
+    with pytest.raises(ValueError):
+        svc.review(one["id"], "reopen", by="anna")
+
+
+def test_a_retired_value_is_listed_as_discarded_and_a_replaced_one_is_not(svc):
+    say(svc, "Acme|tier|gold||2026-01-01", "chat")
+    svc.train(scope="sales", by="anna", subject="Acme", subject_type="company",
+              property="tier", value="platinum")              # replaces gold: history, not here
+    assert discarded(svc) == []
+    svc.retire(belief(svc, "tier").id, by="anna", note="wrong account")
+    assert [(i["value"], i["discarded"]["note"]) for i in discarded(svc)] == [
+        ("platinum", "wrong account")]
+
+
 def test_a_property_can_set_its_own_reopen_threshold(svc):
     say(svc, "Acme|lesson|short works|Short mails got replies.")
     parent = belief(svc, "lesson")

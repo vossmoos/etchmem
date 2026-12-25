@@ -206,7 +206,10 @@ class Governance:
     # ── inbox ───────────────────────────────────────────────────────────────
 
     def inbox(self, *, access=None, kinds=None, types=None, limit: int = 200) -> dict:
-        """What waits for a person, newest first within each type."""
+        """What waits for a person, newest first within each type.
+
+        `discarded` is listed only when asked for: what a person discarded or
+        retired, to be decided again (published, or moved back to the drafts)."""
         left, right = self.stores.left, self.stores.right
         registry = load_extensions()
         etype = self._entity_types()
@@ -223,8 +226,14 @@ class Governance:
             return (ent.name, ent.type) if ent else (entity_id, None)
 
         items: list[dict] = []
-        if "candidate" in types:
-            reviews, _ = right.list_reviews(R_CANDIDATE, limit=2000)
+        for state, shape in ((R_CANDIDATE, "candidate"), (R_REJECTED, "discarded")):
+            if shape not in types:
+                continue
+            reviews, _ = right.list_reviews(state, limit=2000)
+            if shape == "discarded":
+                # Not what a person's own publish replaced: that is in the history.
+                reviews = sorted((r for r in reviews if r.get("note") != "replaced"),
+                                 key=lambda r: r.get("decided_at") or 0.0, reverse=True)
             claims = {c.id: c for c in left.claims_by_ids([r["claim_id"] for r in reviews])}
             gone = [r["claim_id"] for r in reviews if r["claim_id"] not in claims]
             if gone:
@@ -250,7 +259,9 @@ class Governance:
                     head is not None and head.state == E_APPROVED)
                 why = r.get("reason") or (
                     WAIT_PERSON if policy.mode == REVIEW_REQUIRED else WAIT_EVIDENCE)
-                if why == WAIT_REOPENED:
+                if shape == "discarded":
+                    why, reason = None, r.get("note") or ""
+                elif why == WAIT_REOPENED:
                     since = r.get("decided_at") or 0.0
                     again = sum(1 for s in sigs if s.created_at > since)
                     reason = (f"Discarded earlier ({r.get('note') or 'no note'}); stated "
@@ -272,7 +283,7 @@ class Governance:
                               f"{policy.min_signals} signals.")
                 hidden = settings.claims_anonymization
                 items.append({
-                    "type": "candidate", "id": c.id, "entity_id": c.entity_id,
+                    "type": shape, "id": c.id, "entity_id": c.entity_id,
                     "entity_name": name, "entity_type": kind_of_subject,
                     "property": c.property, "kind": registry.kind_of(c.property),
                     "scope": c.scope, "value": c.value, "detail": c.detail or "",
@@ -296,6 +307,9 @@ class Governance:
                         "excerpt": None if hidden else excerpt(
                             newest.content, [c.value, name], max(settings.quote_chars, 300))}),
                     "created_at": r["created_at"]})
+                if shape == "discarded":
+                    items[-1].update(created_at=r.get("decided_at") or r["created_at"],
+                                     discarded={"at": r.get("decided_at"), "note": r.get("note")})
         if "contested" in types:
             for e in right.contested_etches(limit=500):
                 if not shown(e.scope, e.property, e.entity_id):
@@ -353,15 +367,24 @@ class Governance:
 
     def review(self, claim_id: str, decision: str, *, by: str,
                note: str | None = None) -> dict | None:
-        """Approve or reject one held value. None = no such claim."""
+        """Approve or reject one held value, or move a discarded one back to the
+        drafts (`reopen`: it waits for a person again). None = no such claim."""
         left, right = self.stores.left, self.stores.right
         found = left.claims_by_ids([claim_id])
         if not found:
             return None
         c = found[0]
-        state = R_APPROVED if decision == "approve" else R_REJECTED
-        right.set_review(c.id, entity_id=c.entity_id, prop=c.property, scope=c.scope,
-                         state=state, decided_by=by, note=note)
+        if decision == "reopen":
+            was = right.get_review(c.id)
+            if was is None or was["state"] != R_REJECTED:
+                raise ValueError("Only a discarded statement can be moved back to the drafts.")
+            state = R_CANDIDATE
+            right.set_review(c.id, entity_id=c.entity_id, prop=c.property, scope=c.scope,
+                             state=state, reason=WAIT_PERSON)
+        else:
+            state = R_APPROVED if decision == "approve" else R_REJECTED
+            right.set_review(c.id, entity_id=c.entity_id, prop=c.property, scope=c.scope,
+                             state=state, decided_by=by, note=note)
         left.set_claims_status([c.id], C_NEW)
         replaced = 0
         if state == R_APPROVED:
@@ -382,8 +405,10 @@ class Governance:
         if e is None:
             return None
         wanted = None if value is None else normalize_value(value)
+        out = {cid for cid, r in right.reviews_for_pair(e.entity_id, e.property).items()
+               if r["state"] == R_REJECTED}      # already out: its own decision stands
         hit = [c for c in left.claims_for_pair(e.entity_id, e.property)
-               if c.polarity == "asserted" and (
+               if c.polarity == "asserted" and c.id not in out and (
                    wanted is None or c.value_norm == wanted or normalize_value(c.value) == wanted)]
         for c in hit:
             right.set_review(c.id, entity_id=c.entity_id, prop=c.property, scope=c.scope,

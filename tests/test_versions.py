@@ -224,12 +224,12 @@ def test_versions_and_usage_over_rest(svc, monkeypatch):
     c = TestClient(app_main.app)
     say(svc, "Acme|tier|gold||2026-01-01", "chat")
     say(svc, "Acme|tier|platinum||2026-02-01", "mail")
-    assert c.get("/v1/versions").json()["scopes"][0]["version"] == 2
-    assert [v["version"] for v in c.get("/v1/versions", params={"scope": "sales"}).json()[
+    assert c.get("/v1/history").json()["scopes"][0]["version"] == 2
+    assert [v["version"] for v in c.get("/v1/history", params={"scope": "sales"}).json()[
         "versions"]] == [2, 1]
-    diff = c.get("/v1/versions/diff", params={"scope": "sales", "from": 1}).json()
+    diff = c.get("/v1/history/diff", params={"scope": "sales", "from": 1}).json()
     assert (diff["to"], diff["changes"][0]["after"]["value"]) == (2, "platinum")
-    assert c.get("/v1/versions/diff", params={"scope": "sales", "from": 7}).status_code == 404
+    assert c.get("/v1/history/diff", params={"scope": "sales", "from": 7}).status_code == 404
 
     used = c.post("/v1/usage", json={"run_id": "job-1", "outcome": "success", "beliefs": [
         "company_acme::tier", {"etch_id": "company_acme::tier", "version": 1}]}).json()
@@ -238,13 +238,13 @@ def test_versions_and_usage_over_rest(svc, monkeypatch):
         "summary"] == {"runs": 1, "by_outcome": {"success": 1}}
     assert c.post("/v1/usage", json={"run_id": ""}).status_code == 422
 
-    out = c.post("/v1/versions/restore", json={"scope": "sales", "version": 1}).json()
+    out = c.post("/v1/history/restore", json={"scope": "sales", "version": 1}).json()
     assert (out["version"], out["beliefs"]) == (3, 1)
     assert belief(svc, "tier").current_value == "gold"
     back = c.post("/v1/etch/company_acme::tier/restore", json={"version": 2}).json()
     assert back["scope_version"] == 4 and belief(svc, "tier").current_value == "platinum"
     assert c.post("/v1/etch/company_acme::tier/restore", json={"version": 40}).status_code == 404
-    assert c.post("/v1/versions/restore", json={"scope": "sales", "version": 40}).status_code == 404
+    assert c.post("/v1/history/restore", json={"scope": "sales", "version": 40}).status_code == 404
 
 
 def test_erasing_a_subject_removes_it_from_versions_and_usage(svc):

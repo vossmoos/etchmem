@@ -5,32 +5,36 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>etchmem console</title>
 <style>
+  /* Colours and type follow etchmem.io: ink, sand and terracotta; Bricolage
+     Grotesque for headings, Source Sans 3 for text. */
   :root {
-    --bg: #f5f6f8; --surface: #fff; --sunken: #f9fafb; --line: #e4e7ec; --line-2: #d0d5dd;
-    --ink: #101828; --ink-2: #475467; --ink-3: #8a94a6;
-    --accent: #3538cd; --accent-ink: #fff; --accent-bg: #eef0ff; --accent-line: #c7cbff;
-    --ok: #067647; --ok-bg: #ecfdf3; --warn: #b54708; --warn-bg: #fffaeb;
-    --bad: #b42318; --bad-bg: #fef3f2;
-    --fact: #475467; --fact-bg: #f2f4f7; --instruction: #3538cd; --instruction-bg: #eef0ff;
-    --experience: #0e7090; --experience-bg: #ecfdff;
-    --mark: #fef0c7; --shadow: 0 1px 2px rgba(16,24,40,.05); --pop: 0 12px 32px rgba(16,24,40,.16);
+    --bg: #f7f1e9; --surface: #fffaf4; --sunken: #f3ebe1; --line: #e2d9cc; --line-2: #cfc3b2;
+    --ink: #1a2e44; --ink-2: #4a5d6f; --ink-3: #85919c;
+    --accent: #9a5632; --accent-ink: #fffaf4; --accent-bg: #f6e6da; --accent-line: #e0bda3;
+    --ok: #3f5941; --ok-bg: #e4ede2; --warn: #8a5a12; --warn-bg: #f8ecd4;
+    --bad: #a3301e; --bad-bg: #f8e2da;
+    --fact: #4a5d6f; --fact-bg: #ece5da; --instruction: #1a2e44; --instruction-bg: #dde5ea;
+    --experience: #2f6072; --experience-bg: #deebee;
+    --mark: #f1dcb6; --shadow: 0 1px 2px rgba(26,46,68,.06); --pop: 0 12px 32px rgba(26,46,68,.18);
     --r: 10px; --side: 232px;
+    --font-display: "Bricolage Grotesque", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+    --font-body: "Source Sans 3", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0c111d; --surface: #161b26; --sunken: #111622; --line: #262d3b; --line-2: #37405099;
-      --ink: #f0f2f5; --ink-2: #a9b1be; --ink-3: #6f7889;
-      --accent: #8b9cff; --accent-ink: #0c111d; --accent-bg: #1c2150; --accent-line: #343b8a;
-      --ok: #47cd89; --ok-bg: #0b2b1c; --warn: #fdb022; --warn-bg: #33230a;
-      --bad: #f97066; --bad-bg: #3a1512;
-      --fact: #a9b1be; --fact-bg: #222938; --instruction: #a4b0ff; --instruction-bg: #1c2150;
-      --experience: #67e3f9; --experience-bg: #0b2c36;
+      --bg: #101c2a; --surface: #1a2e44; --sunken: #152536; --line: #2a4258; --line-2: #3a556d;
+      --ink: #f3ebe1; --ink-2: #b9c3cb; --ink-3: #7f8e9b;
+      --accent: #d4a574; --accent-ink: #152536; --accent-bg: #3b2d22; --accent-line: #6e4d36;
+      --ok: #9cc09e; --ok-bg: #1f3526; --warn: #e2b465; --warn-bg: #3a2c12;
+      --bad: #ec8f7b; --bad-bg: #43211a;
+      --fact: #b9c3cb; --fact-bg: #243a50; --instruction: #e8d5c0; --instruction-bg: #2a4258;
+      --experience: #8fc6d8; --experience-bg: #1b3a46;
       --mark: #5c4a12; --shadow: none; --pop: 0 12px 32px rgba(0,0,0,.5);
     }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
-  body { background: var(--bg); color: var(--ink); font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--font-body);
          -webkit-font-smoothing: antialiased; }
   button, input, select, textarea { font: inherit; color: inherit; }
   button { cursor: pointer; background: none; border: 0; }
@@ -46,7 +50,7 @@
   #app { display: grid; grid-template-columns: var(--side) minmax(0, 1fr); min-height: 100%; }
   #side { background: var(--surface); border-right: 1px solid var(--line); padding: 16px 12px; display: flex; flex-direction: column;
           gap: 4px; position: sticky; top: 0; height: 100vh; }
-  .brand { display: flex; align-items: center; gap: 9px; padding: 4px 8px 16px; font-weight: 650; font-size: 15px; letter-spacing: -.01em; }
+  .brand { display: flex; align-items: center; gap: 9px; padding: 4px 8px 16px; font-family: var(--font-display); font-weight: 700; font-size: 17px; letter-spacing: -.02em; }
   .brand i { width: 24px; height: 24px; border-radius: 7px; background: var(--accent); display: grid; place-items: center; }
   .brand i::after { content: ""; width: 10px; height: 10px; border: 2px solid var(--accent-ink); border-radius: 50%; border-right-color: transparent; transform: rotate(-45deg); }
   .nav-h { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); padding: 14px 10px 4px; }
@@ -55,7 +59,7 @@
   .nav.on { background: var(--accent-bg); color: var(--accent); }
   .nav svg { width: 17px; height: 17px; flex: none; }
   .nav .n { margin-left: auto; font-size: 12px; font-weight: 600; background: var(--accent); color: var(--accent-ink); border-radius: 99px; padding: 0 7px; min-width: 20px; text-align: center; }
-  .nav .n.bad { background: var(--bad); color: #fff; }
+  .nav .n.bad { background: var(--bad); color: var(--surface); }
   .nav .n.quiet { background: none; color: var(--ink-3); font-weight: 500; padding: 0; }
   .d-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .side-foot { margin-top: auto; padding: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
@@ -70,8 +74,8 @@
   }
 
   /* type */
-  h1 { font-size: 22px; font-weight: 650; letter-spacing: -.02em; line-height: 1.25; }
-  h2 { font-size: 15px; font-weight: 600; }
+  h1 { font-family: var(--font-display); font-size: 24px; font-weight: 700; letter-spacing: -.03em; line-height: 1.2; }
+  h2 { font-family: var(--font-display); font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
   h3 { font-size: 12px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
   .lede { color: var(--ink-2); margin-top: 4px; max-width: 74ch; }
   .muted { color: var(--ink-2); } .faint { color: var(--ink-3); } .small { font-size: 12.5px; }
@@ -113,7 +117,7 @@
   .seg { display: inline-flex; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; padding: 2px; gap: 2px; flex-wrap: wrap; }
   .seg button { height: 28px; padding: 0 11px; border-radius: 7px; color: var(--ink-2); font-weight: 550; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
   .seg button:hover { color: var(--ink); }
-  .seg button.on { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(16,24,40,.12); }
+  .seg button.on { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(26,46,68,.14); }
   .seg .c { font-size: 11.5px; color: var(--ink-3); font-weight: 500; }
   .note { border-radius: 9px; padding: 10px 14px; background: var(--accent-bg); color: var(--ink); border: 1px solid var(--accent-line); }
   .note.warn { background: var(--warn-bg); border-color: transparent; } .note.bad { background: var(--bad-bg); border-color: transparent; }
@@ -169,7 +173,7 @@
   @media (max-width: 720px) { .b { grid-template-columns: 1fr; gap: 6px; } .b-m { align-items: flex-start; flex-direction: row; flex-wrap: wrap; } }
 
   /* drawer */
-  #scrim { position: fixed; inset: 0; background: rgba(16,24,40,.28); z-index: 40; }
+  #scrim { position: fixed; inset: 0; background: rgba(21,37,54,.36); z-index: 40; }
   #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(680px, 100vw); background: var(--surface); border-left: 1px solid var(--line);
             box-shadow: var(--pop); z-index: 41; display: flex; flex-direction: column; }
   .d-head { padding: 18px 22px 14px; border-bottom: 1px solid var(--line); }
@@ -217,7 +221,7 @@
   .qi-h span { margin-left: auto; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
   .qi-v { color: var(--ink-2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ink-3); flex: none; }
-  .dot.candidate { background: var(--accent); } .dot.contested, .dot.conflict { background: var(--warn); } .dot.stale { background: var(--ink-3); }
+  .dot.candidate { background: var(--accent); } .dot.contested, .dot.conflict { background: var(--warn); } .dot.stale { background: var(--ink-3); } .dot.discarded { background: var(--bad); }
   .vs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 720px) { .vs { grid-template-columns: 1fr; } }
   .side-card { border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; background: var(--sunken); }
@@ -236,7 +240,7 @@
   .item .acts { display: flex; gap: 6px; margin-top: 8px; opacity: 0; transition: opacity .12s; }
   .item:hover .acts, .item:focus-within .acts { opacity: 1; }
 
-  /* drafts, versions, usage */
+  /* drafts, changes, usage */
   ins { background: var(--ok-bg); color: var(--ok); text-decoration: none; border-radius: 3px; padding: 0 1px; }
   del { background: var(--bad-bg); color: var(--bad); border-radius: 3px; padding: 0 1px; }
   .difftext { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
@@ -247,11 +251,11 @@
   .chg { padding: 14px 18px; border-bottom: 1px solid var(--line); }
   .chg:last-child { border-bottom: 0; }
   .chg .vs { margin-top: 10px; }
-  .vrow { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); cursor: pointer; border-left: 3px solid transparent; }
-  .vrow:last-child { border-bottom: 0; }
-  .vrow:hover { background: var(--sunken); }
-  .vrow.on { background: var(--accent-bg); border-left-color: var(--accent); }
-  .vrow .num { font-weight: 650; font-variant-numeric: tabular-nums; }
+  .logrow { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); cursor: pointer; border-left: 3px solid transparent; }
+  .logrow:last-child { border-bottom: 0; }
+  .logrow:hover { background: var(--sunken); }
+  .logrow.on { background: var(--accent-bg); border-left-color: var(--accent); }
+  .logrow .num { font-weight: 650; font-variant-numeric: tabular-nums; }
   .cnt { font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 600; }
   .cnt.add { color: var(--ok); } .cnt.chgd { color: var(--accent); } .cnt.ret { color: var(--bad); }
 
@@ -353,7 +357,7 @@ const S = { me: null, tab: "search", config: null, cat: null, inboxCount: 0,
             r: { type: "", q: "", src: "", wait: "", cap: 100, sel: null, checked: new Set(), items: [], counts: {}, total: 0, mode: "" },
             t: { agent: "", experience: false, pane: "write" },
             tr: { id: "", tab: "timeline", data: null },
-            v: { scope: "", sel: 0, mode: "this", scopes: [], hist: [], current: 0, diff: null, since: null, quick: "", base: null },
+            log: { scope: "", sel: 0, mode: "this", scopes: [], hist: [], current: 0, diff: null, since: null, quick: "", base: null },
             u: { agent: "", outcome: "", data: null },
             brief: null };
 
@@ -727,22 +731,26 @@ const RTYPES = { candidate: "Drafts", contested: "Disputed", conflict: "Contradi
 const WAITS = { person: ["Needs your decision", "instruction"], disputed: ["Disputed change", "warn"],
                 reopened: ["Stated again after a discard", "warn"], evidence: ["Waits for more evidence", ""] };
 const waitOf = i => WAITS[i.waiting_for] || WAITS.person;
+// A draft, or one that was discarded: both are one statement to decide on.
+const isDraft = i => i.type === "candidate" || i.type === "discarded";
 async function viewReview() {
-  const r = S.r, all = await call("v1/inbox", { query: { limit: 500 } });
-  r.items = all.items; r.counts = all.counts; r.total = all.total; S.inboxCount = all.total; renderNav();
+  const r = S.r, [all, out] = await Promise.all([call("v1/inbox", { query: { limit: 500 } }),
+    call("v1/inbox", { query: { type: "discarded", limit: 500 } })]);
+  r.items = all.items.concat(out.items); r.counts = all.counts; r.total = all.total; S.inboxCount = all.total; renderNav();
   r.checked = new Set([...r.checked].filter(id => r.items.some(i => i.id === id)));
   $("#view").innerHTML = `
     <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Drafts</h1>
-      <p class="lede">Knowledge that is not published yet. Agents work from what is published and never see a draft. Publish a draft, discard it, or edit it first; a discarded value stays out when it is stated again.</p></div>
+      <p class="lede">Knowledge that is not published yet. Agents work from what is published and never see a draft. Publish a draft, discard it, or edit it first; a discarded value stays out when it is stated again. What you discarded is kept under Discarded and can be published after all.</p></div>
       <div class="faint small"><kbd>J</kbd> <kbd>K</kbd> move · <kbd>P</kbd> publish · <kbd>D</kbd> discard · <kbd>E</kbd> edit</div></div>
     <div class="row" style="margin-bottom:12px">
       <div class="seg"><button class="${r.type ? "" : "on"}" data-act="r-type" data-v="">All<span class="c">${all.total}</span></button>
         ${Object.entries(RTYPES).map(([t, n]) => `<button class="${r.type === t ? "on" : ""}" data-act="r-type" data-v="${t}"><span class="dot ${t}"></span>${n}<span class="c">${all.counts[t] || 0}</span></button>`).join("")}</div>
+      <div class="seg"><button class="${r.type === "discarded" ? "on" : ""}" data-act="r-type" data-v="discarded"><span class="dot discarded"></span>Discarded<span class="c">${out.total}</span></button></div>
       <span class="right"></span>
       ${(() => { const waits = Object.keys(WAITS).filter(w => all.items.some(i => i.waiting_for === w));
-        return waits.length > 1 || r.wait ? `<select class="pill ${r.wait ? "set" : ""}" data-f="r-wait" aria-label="Why it waits"><option value="">Why it waits: any reason</option>
+        return r.type === "discarded" ? "" : waits.length > 1 || r.wait ? `<select class="pill ${r.wait ? "set" : ""}" data-f="r-wait" aria-label="Why it waits"><option value="">Why it waits: any reason</option>
           ${waits.map(w => `<option value="${w}" ${w === r.wait ? "selected" : ""}>${WAITS[w][0]}</option>`).join("")}</select>` : ""; })()}
-      ${(() => { const srcs = [...new Set(all.items.flatMap(i => i.sources || []))].sort();
+      ${(() => { const srcs = [...new Set(r.items.flatMap(i => i.sources || []))].sort();
         return srcs.length > 1 || r.src ? `<select class="pill ${r.src ? "set" : ""}" data-f="r-src" aria-label="Stated by"><option value="">Stated by: anyone</option>
           ${srcs.map(x => `<option value="${esc(x)}" ${x === r.src ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""; })()}
       <input id="r-q" type="search" placeholder="Filter the queue…" value="${esc(r.q)}" style="width:220px" aria-label="Filter the queue"></div>
@@ -752,7 +760,7 @@ async function viewReview() {
 // What the filters leave, kept together by subject, at most `cap` of them on screen.
 function queueItems() {
   const r = S.r, q = r.q.trim().toLowerCase();
-  const hit = r.items.filter(i => (!r.type || i.type === r.type) && (!r.src || (i.sources || []).includes(r.src)) && (!r.wait || i.waiting_for === r.wait) &&
+  const hit = r.items.filter(i => (r.type ? i.type === r.type : i.type !== "discarded") && (!r.src || (i.sources || []).includes(r.src)) && (!r.wait || r.type === "discarded" || i.waiting_for === r.wait) &&
     (!q || [i.entity_name, i.property, i.value, i.detail, i.a && i.a.value, i.b && i.b.value].join(" ").toLowerCase().includes(q)));
   const first = new Map(); hit.forEach((i, n) => { const k = groupKey(i); if (!first.has(k)) first.set(k, n); });
   hit.sort((a, b) => first.get(groupKey(a)) - first.get(groupKey(b)));
@@ -770,7 +778,8 @@ function renderQueue() {
       <div>${i.type === "candidate" ? `<input type="checkbox" data-check="${esc(i.id)}" ${r.checked.has(i.id) ? "checked" : ""} aria-label="Select">` : `<span class="dot ${i.type}" style="margin-top:7px"></span>`}</div>
       <div style="min-width:0"><div class="qi-h"><b>${esc(i.type === "conflict" ? `${i.a.value} ↔ ${i.b.value}` : i.value)}</b><span>${ago(i.created_at)}</span></div>
         <div class="row small faint" style="margin-top:2px;gap:6px"><span style="text-transform:capitalize">${esc(words(i.property))}</span>·<span>${
-          i.type === "candidate" ? `${i.change ? "Change" : "New"} · ${waitOf(i)[0].toLowerCase()}` : RTYPES[i.type]}</span>${
+          i.type === "candidate" ? `${i.change ? "Change" : "New"} · ${waitOf(i)[0].toLowerCase()}`
+          : i.type === "discarded" ? `Discarded${i.discarded.note ? ": " + esc(i.discarded.note) : ""}` : RTYPES[i.type]}</span>${
           (i.sources || []).length ? `·<span>${i.sources.map(esc).join(", ")}</span>` : ""}</div></div></div>`;
   let n = 0;
   $("#r-list").innerHTML = [...groups.values()].map(g => {
@@ -779,7 +788,8 @@ function renderQueue() {
       return `<div class="qg">${cands.length ? `<input type="checkbox" data-group="${key}" ${cands.every(id => r.checked.has(id)) ? "checked" : ""} aria-label="Select all of ${esc(g[0].entity_name)}">` : `<span></span>`}
         <b class="wrap">${esc(g[0].entity_name)}</b>${g[0].entity_type ? `<span class="tag line">${esc(g[0].entity_type)}</span>` : ""}<span class="faint small right">${plural(g.length, "item")}</span></div>` + g.map(row).join(""); }).join("")
     + (r.matched > items.length ? `<div style="padding:12px;text-align:center"><button class="btn sm" data-act="r-more">Show ${Math.min(100, r.matched - items.length)} more of ${r.matched - items.length}</button></div>` : "")
-    || `<div class="empty"><b>Nothing waits for you</b>${r.q || r.type || r.src || r.wait ? "No item matches this filter." : "Drafts and conflicts appear here."}</div>`;
+    || (r.type === "discarded" ? `<div class="empty"><b>Nothing was discarded</b>${r.q || r.src ? "No item matches this filter." : "What you discard or retire is kept here, so a mistake can be undone."}</div>`
+      : `<div class="empty"><b>Nothing waits for you</b>${r.q || r.type || r.src || r.wait ? "No item matches this filter." : "Drafts and conflicts appear here."}</div>`);
   const count = r.checked.size, cands = items.filter(i => i.type === "candidate");
   $("#r-bulk").innerHTML = count ? `<div class="bulk"><b>${count} selected</b><span class="grow"></span>
     <button class="btn sm" data-act="r-bulk" data-v="approve">Publish</button><button class="btn sm" data-act="r-bulk" data-v="reject">Discard</button>
@@ -791,18 +801,19 @@ function renderQueue() {
 function renderDetail() {
   const r = S.r, i = r.items.find(x => x.id === r.sel), box = $("#r-detail");
   if (!i) { box.innerHTML = ""; return; }
-  const etch = i.type === "candidate" ? (i.change && i.item_id) || `${i.entity_id}::${i.property}` : (i.etch_id || i.id);
-  const hasTrace = i.type !== "candidate" || i.current;
+  const etch = isDraft(i) ? (i.change && i.item_id) || `${i.entity_id}::${i.property}` : (i.etch_id || i.id);
+  const hasTrace = !isDraft(i) || i.current;
   const head = `<div class="pad" style="border-bottom:1px solid var(--line)">
     <div class="row">${i.type === "candidate" ? `<span class="tag ${waitOf(i)[1]}">${waitOf(i)[0]}</span><span class="tag line">${i.change ? "Change to what is published" : "New"}</span>`
+        : i.type === "discarded" ? `<span class="tag bad">Discarded</span>${i.change ? `<span class="tag line">Differs from what is published</span>` : ""}`
         : `<span class="tag ${i.type === "stale" ? "" : "warn"}">${RTYPES[i.type]}</span>`}${kindTag(i.kind)}
       <span class="faint small right">${esc(i.scope || "")}${i.entity_type ? " · " + esc(i.entity_type) : ""}</span></div>
     <h1 class="wrap" style="margin-top:8px;font-size:19px">${esc(i.entity_name)} <span class="muted" style="font-weight:500">· ${esc(words(i.property))}${
-      i.type === "candidate" && (S.config.properties.find(p => p.name === i.property) || {}).multi ? ` › ${esc(i.value)}` : ""}</span></h1>
-    <p class="muted" style="margin-top:4px">${esc(i.reason)}</p></div>`;
+      isDraft(i) && (S.config.properties.find(p => p.name === i.property) || {}).multi ? ` › ${esc(i.value)}` : ""}</span></h1>
+    <p class="muted" style="margin-top:4px">${i.type === "discarded" ? `Discarded ${i.discarded.at ? when(i.discarded.at) : ""}; agents do not see it.${i.reason ? ` Reason given: ${esc(i.reason)}` : ""}` : esc(i.reason)}</p></div>`;
   const traceBtn = hasTrace ? `<button class="btn ghost right" data-act="trace" data-v="${esc(etch)}">${icon("trace")}History</button>` : "";
   let body = "", bar = "";
-  if (i.type === "candidate") {
+  if (isDraft(i)) {
     const cur = !i.current ? [] : i.current.is_item ? [{ value: i.current.value, detail: i.current.text }]
       : (i.current.details && i.current.details.length ? i.current.details.map(d => ({ value: d.value, detail: d.detail })) : [{ value: i.current.value, detail: "" }]);
     // A change is shown word by word against what it would replace.
@@ -811,9 +822,9 @@ function renderDetail() {
     body = r.mode === "edit" ? `<div class="pad"><h3>Edit, then publish</h3>
         <label for="e-label">Short name</label><input id="e-label" type="text" value="${esc(i.value)}">
         <label for="e-text">Wording</label><textarea id="e-text">${esc(i.detail || i.value)}</textarea>
-        <p class="faint small" style="margin-top:8px">Your wording is published under your name; the draft is set aside.</p></div>`
+        <p class="faint small" style="margin-top:8px">Your wording is published under your name; ${i.type === "discarded" ? "the discarded statement leaves this list" : "the draft is set aside"}.</p></div>`
       : `<div class="pad stack"><div class="vs">
-          <div class="side-card new"><h3>Draft${i.polarity === "asserted" ? "" : ` · ${esc(i.polarity)}`}</h3>${valueHtml({ value: i.value, detail: i.detail }, "", false)}</div>
+          <div class="side-card new"><h3>${i.type === "discarded" ? "Discarded" : "Draft"}${i.polarity === "asserted" ? "" : ` · ${esc(i.polarity)}`}</h3>${valueHtml({ value: i.value, detail: i.detail }, "", false)}</div>
           <div class="side-card"><h3>${i.change ? "Published now" : listed && cur.length ? "In the list now" : "Published now"}${i.current ? ` · v${i.current.version}` : ""}</h3>
             ${cur.length ? cur.slice(0, 6).map(v => valueHtml(v, "", true)).join("") + (cur.length > 6 ? `<div class="faint small" style="margin-top:6px">+ ${cur.length - 6} more</div>` : "")
               : `<p class="muted">Nothing yet. Publishing makes this the first ${listed ? "item" : "value"}.</p>`}</div></div>
@@ -827,6 +838,9 @@ function renderDetail() {
         ${r.mode === "reject" ? `<div><label for="r-note" style="margin-top:0">Why discard? <small>optional, no personal data; shown if it is stated again</small></label><input id="r-note" type="text" placeholder="e.g. outdated, wrong product"></div>` : ""}</div>`;
     bar = r.mode === "edit" ? `<button class="btn primary" data-act="r-save-edit">Save and publish</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
       : r.mode === "reject" ? `<button class="btn danger" data-act="r-do" data-v="reject">Confirm discard</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
+      : i.type === "discarded" ? `<button class="btn primary" data-act="r-do" data-v="approve">Publish <kbd>P</kbd></button>
+         <button class="btn" data-act="r-mode" data-v="edit">Edit and publish <kbd>E</kbd></button>
+         <button class="btn" data-act="r-do" data-v="reopen">Back to drafts <kbd>B</kbd></button>${traceBtn}`
       : `<button class="btn primary" data-act="r-do" data-v="approve">Publish <kbd>P</kbd></button>
          <button class="btn danger" data-act="r-mode" data-v="reject">Discard <kbd>D</kbd></button>
          <button class="btn" data-act="r-mode" data-v="edit">Edit and publish <kbd>E</kbd></button>${traceBtn}`;
@@ -858,7 +872,7 @@ async function decide(ids, decision, note) {
     await call(`v1/review/${encodeURIComponent(id)}`, { method: "POST", body: { decision, note: note || null } }); done++;
   }
   S.r.mode = ""; S.r.checked = new Set();
-  toast(decision === "approve" ? `${plural(done, "draft")} published.` : `${plural(done, "draft")} discarded.`);
+  toast(decision === "reopen" ? "Moved back to the drafts." : decision === "approve" ? (S.r.type === "discarded" ? "Published." : `${plural(done, "draft")} published.`) : `${plural(done, "draft")} discarded.`);
   await refreshShared();
   await reloadReview();
 }
@@ -872,7 +886,8 @@ async function saveEdit() {
   const label = $("#e-label").value.trim(), text = $("#e-text").value.trim();
   if (!label && !text) return toast("Write the wording first.");
   const spec = S.config.properties.find(p => p.name === i.property);
-  await call(`v1/review/${encodeURIComponent(i.id)}`, { method: "POST", body: { decision: "reject", note: "replaced by an edited wording" } });
+  // The statement is set aside either way; a discard the edit replaces leaves the Discarded list.
+  await call(`v1/review/${encodeURIComponent(i.id)}`, { method: "POST", body: { decision: "reject", note: i.type === "discarded" ? "replaced" : "replaced by an edited wording" } });
   await call("v1/train", { method: "POST", body: { scope: i.scope, subject: i.entity_name, property: i.property, value: label || null, text,
     subject_type: i.entity_type || (spec && spec.entity_types[0]) || "topic" } });
   S.r.mode = ""; toast("Saved under your name and published."); await reloadReview();
@@ -1031,16 +1046,16 @@ const VACT = { consolidation: "validated automatically", approve: "draft publish
 const vact = x => { const t = VACT[x.action] || x.action; return t.charAt(0).toUpperCase() + t.slice(1); };
 const counts = v => [v.added ? `<span class="cnt add" title="added">+${v.added}</span>` : "", v.changed ? `<span class="cnt chgd" title="changed">~${v.changed}</span>` : "",
                      v.retired ? `<span class="cnt ret" title="retired">−${v.retired}</span>` : ""].filter(Boolean).join(" ");
-async function viewVersions() {
-  const v = S.v;
-  v.scopes = (await call("v1/versions")).scopes.filter(s => s.scope);
+async function viewChanges() {
+  const v = S.log;
+  v.scopes = (await call("v1/history")).scopes.filter(s => s.scope);
   if (!v.scopes.some(s => s.scope === v.scope)) { v.scope = v.scopes.length ? v.scopes[0].scope : ""; v.sel = 0; }
   if (!v.scope) {
     $("#view").innerHTML = `<div class="stack"><div><h1>Changes</h1><p class="lede">Every change to what is published, per scope.</p></div>
       <div class="card empty"><b>No change yet</b>The first one appears when something is published.</div></div>`;
     return;
   }
-  const h = await call("v1/versions", { query: { scope: v.scope, limit: 300, since: v.since || "" } });
+  const h = await call("v1/history", { query: { scope: v.scope, limit: 300, since: v.since || "" } });
   v.hist = h.versions; v.current = h.version; v.base = v.since ? h.base : null;
   // With a time set, the page opens on everything since then; a version is opened by clicking it.
   if (v.since && !v.hist.some(x => x.version === v.sel)) v.sel = 0;
@@ -1051,46 +1066,46 @@ async function viewVersions() {
     <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Changes</h1>
       <p class="lede">Every change to what is published, per scope, newest first. Set a time to see everything that changed since then in one list, and undo it if needed. Each change has a number (as in <span class="mono">${esc(v.scope)}@${v.current}</span>): the reference agents quote for the knowledge they read, and a point you can compare with or return to.</p></div></div>
     <div class="row" style="margin-bottom:12px">
-      <select class="pill set" data-f="v-scope" aria-label="Scope">${v.scopes.map(s => `<option value="${esc(s.scope)}" ${s.scope === v.scope ? "selected" : ""}>${esc(s.scope)} · version ${s.version}</option>`).join("")}</select>
+      <select class="pill set" data-f="log-scope" aria-label="Scope">${v.scopes.map(s => `<option value="${esc(s.scope)}" ${s.scope === v.scope ? "selected" : ""}>${esc(s.scope)} · version ${s.version}</option>`).join("")}</select>
       <span class="muted small">Changes since</span>
-      <input type="datetime-local" id="v-since" value="${v.since ? local(v.since) : ""}" style="width:210px" aria-label="Changes since">
+      <input type="datetime-local" id="log-since" value="${v.since ? local(v.since) : ""}" style="width:210px" aria-label="Changes since">
       <div class="seg">${[["today", "Today"], ["yesterday", "Yesterday"], ["week", "7 days"]].map(([k, n]) =>
-        `<button class="${v.quick === k ? "on" : ""}" data-act="v-quick" data-v="${k}">${n}</button>`).join("")}</div>
-      ${v.since ? `<button class="btn ghost sm" data-act="v-quick" data-v="">Show all</button>` : ""}
+        `<button class="${v.quick === k ? "on" : ""}" data-act="log-quick" data-v="${k}">${n}</button>`).join("")}</div>
+      ${v.since ? `<button class="btn ghost sm" data-act="log-quick" data-v="">Show all</button>` : ""}
       <span class="faint small right">${plural(v.hist.length, "change")}${v.since ? ` since then` : v.hist.length < v.current ? ` shown of ${v.current}` : ""}</span></div>
-    <div class="rv"><div class="card q" id="v-list"></div><div id="v-detail"></div></div>`;
-  await renderVersion();
+    <div class="rv"><div class="card q" id="log-list"></div><div id="log-detail"></div></div>`;
+  await renderChange();
 }
-async function renderVersion() {
-  const v = S.v, period = !!v.since && !v.sel, cur = v.hist.find(x => x.version === v.sel);
-  $("#v-list").innerHTML = (v.since ? `<div class="vrow ${period ? "on" : ""}" data-act="v-sel" data-v="0" tabindex="0" role="button">
+async function renderChange() {
+  const v = S.log, period = !!v.since && !v.sel, cur = v.hist.find(x => x.version === v.sel);
+  $("#log-list").innerHTML = (v.since ? `<div class="logrow ${period ? "on" : ""}" data-act="log-sel" data-v="0" tabindex="0" role="button">
       <div class="num">all</div><div style="min-width:0"><div class="qi-h"><b>Everything since ${when(v.since)}</b></div>
         <div class="row small faint" style="margin-top:2px;gap:8px"><span>${v.hist.length ? `versions ${v.base + 1} to ${v.current}, in one comparison` : "nothing changed"}</span></div></div></div>` : "")
-    + v.hist.map(x => `<div class="vrow ${x.version === v.sel ? "on" : ""}" data-act="v-sel" data-v="${x.version}" tabindex="0" role="button">
+    + v.hist.map(x => `<div class="logrow ${x.version === v.sel ? "on" : ""}" data-act="log-sel" data-v="${x.version}" tabindex="0" role="button">
       <div class="num">v${x.version}</div>
       <div style="min-width:0"><div class="qi-h"><b>${esc(vact(x))}</b><span title="${when(x.at)}">${ago(x.at)}</span></div>
         <div class="row small faint" style="margin-top:2px;gap:8px"><span>${when(x.at)}</span>${counts(x)}${x.version === v.current ? `<span class="tag ok">current</span>` : ""}</div>
         ${x.note ? `<div class="qi-v" style="margin-top:2px">${esc(x.note)}</div>` : ""}</div></div>`).join("");
-  if (!cur && !period) { $("#v-detail").innerHTML = ""; return; }
+  if (!cur && !period) { $("#log-detail").innerHTML = ""; return; }
   const latest = !period && v.sel === v.current;
   if (latest) v.mode = "this";
   // What is compared, and the version a restore goes back to.
   const [from, to] = period ? [v.base, v.current] : v.mode === "since" ? [v.sel, v.current] : [v.sel - 1, v.sel];
   const back = period || v.mode === "since" || !latest ? (period ? v.base : v.sel) : null;
   const key = `${v.scope}/${from}/${to}`;
-  const d = v.diff = await call("v1/versions/diff", { query: { scope: v.scope, from, to } });
-  if (key !== `${S.v.scope}/${d.from}/${d.to}`) return;       // another one was chosen meanwhile
+  const d = v.diff = await call("v1/history/diff", { query: { scope: v.scope, from, to } });
+  if (key !== `${S.log.scope}/${d.from}/${d.to}`) return;       // another one was chosen meanwhile
   const side = (x, cls, title) => x ? `<div class="side-card ${cls}"><h3>${title} · v${x.version}${x.in_force ? "" : " · retired"}</h3>${valueHtml({ value: x.value, detail: x.text }, "", false)}</div>`
                                     : `<div class="side-card"><h3>${title}</h3><p class="muted">Not published.</p></div>`;
   const TAGS = { added: ["Added", "ok"], changed: ["Changed", "instruction"], retired: ["Retired", "bad"] };
   const canRestore = back !== null && back < v.current && (period ? d.count > 0 : true);
-  $("#v-detail").innerHTML = `<div class="card">
+  $("#log-detail").innerHTML = `<div class="card">
     <div class="pad" style="border-bottom:1px solid var(--line)">
       ${period ? `<div class="row"><h1 style="font-size:19px">${esc(v.scope)} · changes since ${when(v.since)}</h1></div>
           <p class="muted" style="margin-top:4px">${v.base ? `Version ${v.base} was current then` : "Nothing was published then"}; version ${v.current} is current now.</p>`
         : `<div class="row"><h1 style="font-size:19px">${esc(v.scope)} · version ${cur.version}</h1>${latest ? `<span class="tag ok">current</span>` : ""}
-        ${latest ? "" : `<div class="seg right"><button class="${v.mode === "this" ? "on" : ""}" data-act="v-mode" data-v="this">What it changed</button>
-          <button class="${v.mode === "since" ? "on" : ""}" data-act="v-mode" data-v="since">Changed since</button></div>`}</div>
+        ${latest ? "" : `<div class="seg right"><button class="${v.mode === "this" ? "on" : ""}" data-act="log-mode" data-v="this">What it changed</button>
+          <button class="${v.mode === "since" ? "on" : ""}" data-act="log-mode" data-v="since">Changed since</button></div>`}</div>
       <p class="muted" style="margin-top:4px">${esc(vact(cur))} · ${when(cur.at)}</p>
       ${cur.note ? `<p class="wrap" style="margin-top:6px">${esc(cur.note)}</p>` : ""}`}</div>
     <div class="pad" style="border-bottom:1px solid var(--line);padding-top:10px;padding-bottom:10px"><span class="muted small">${
@@ -1107,20 +1122,20 @@ async function renderVersion() {
           : c.change === "added" ? `<div class="vs">${side(b, "new", "Published")}</div>`
           : `<div class="vs">${side(a, "", "Was published")}</div>`}</div>`; }).join("")
       || `<div class="empty">${period ? "Nothing changed since then." : v.mode === "since" ? "Nothing differs: the scope says today what it said at this version." : "The published content did not change in this version."}</div>`}
-    ${!canRestore ? "" : v.restoring ? `<div class="actbar"><input id="v-note" type="text" class="grow" style="min-width:220px" placeholder="Why restore? (optional, no personal data)" aria-label="Why restore">
-        <button class="btn primary" data-act="v-restore" data-v="${back}">${period ? "Undo these changes" : `Restore to version ${back}`}</button><button class="btn" data-act="v-restoring" data-v="">Cancel</button></div>`
-      : `<div class="actbar"><button class="btn" data-act="v-restoring" data-v="1">${period ? `Undo all changes since ${when(v.since)}…` : `Restore the scope to version ${back}…`}</button>
+    ${!canRestore ? "" : v.restoring ? `<div class="actbar"><input id="log-note" type="text" class="grow" style="min-width:220px" placeholder="Why restore? (optional, no personal data)" aria-label="Why restore">
+        <button class="btn primary" data-act="log-restore" data-v="${back}">${period ? "Undo these changes" : `Restore to version ${back}`}</button><button class="btn" data-act="log-restoring" data-v="">Cancel</button></div>`
+      : `<div class="actbar"><button class="btn" data-act="log-restoring" data-v="1">${period ? `Undo all changes since ${when(v.since)}…` : `Restore the scope to version ${back}…`}</button>
       <span class="faint small">Publishes again what ${back ? `version ${back}` : "the empty scope"} said, as version ${v.current + 1}. Nothing is lost.</span></div>`}</div>`;
-  if (v.restoring && canRestore) $("#v-note").focus();
+  if (v.restoring && canRestore) $("#log-note").focus();
 }
 async function restoreScope(el) {
-  const v = S.v, back = Number(el.dataset.v), note = $("#v-note") ? $("#v-note").value.trim() : "";
-  const d = await call("v1/versions/diff", { query: { scope: v.scope, from: back } });
+  const v = S.log, back = Number(el.dataset.v), note = $("#log-note") ? $("#log-note").value.trim() : "";
+  const d = await call("v1/history/diff", { query: { scope: v.scope, from: back } });
   v.restoring = false;
-  if (!d.count) { toast("Nothing to restore: the scope says today what it said then."); return renderVersion(); }
-  const out = await call("v1/versions/restore", { method: "POST", body: { scope: v.scope, version: back, note: note || null } });
+  if (!d.count) { toast("Nothing to restore: the scope says today what it said then."); return renderChange(); }
+  const out = await call("v1/history/restore", { method: "POST", body: { scope: v.scope, version: back, note: note || null } });
   toast(out.failed.length ? `Restored ${out.beliefs}; ${out.failed.length} could not be restored.` : `Restored. ${v.scope} is now at version ${out.version}.`);
-  v.sel = 0; await refreshShared(); await viewVersions();
+  v.sel = 0; await refreshShared(); await viewChanges();
 }
 
 // ── Usage: which run worked from which knowledge ─────────────────────────
@@ -1152,7 +1167,7 @@ async function viewUsage() {
         || `<tr><td colspan="6" class="empty"><b>${all.length ? "No run matches" : "No run has reported yet"}</b>${all.length ? "" : `Agents report with the <span class="mono">report_usage</span> tool or <span class="mono">POST /v1/usage</span>. A brief read with a <span class="mono">run_id</span> is recorded by itself.`}</td></tr>`}</table></div></div>`;
 }
 
-const ACT = { train: "wrote", "train.text": "pasted text", "review.approve": "published a draft", "review.reject": "discarded a draft", retire: "retired", restore: "restored",
+const ACT = { train: "wrote", "train.text": "pasted text", "review.approve": "published a draft", "review.reject": "discarded a draft", "review.reopen": "moved a discard back to drafts", retire: "retired", restore: "restored",
               confirm: "confirmed", report: "downloaded a report", "config.loaded": "configuration loaded", "config.refused": "configuration refused" };
 async function viewActivity() {
   const a = await call("v1/activity", { query: { limit: 400 } });
@@ -1166,7 +1181,7 @@ async function viewActivity() {
         || `<tr><td colspan="4" class="empty">Nothing yet.</td></tr>`}</table></div></div>`;
 }
 
-const VIEWS = { search: viewSearch, review: viewReview, changes: viewVersions, usage: viewUsage,
+const VIEWS = { search: viewSearch, review: viewReview, changes: viewChanges, usage: viewUsage,
                 agents: viewAgents, config: viewConfig, activity: viewActivity };
 
 // ── events ───────────────────────────────────────────────────────────────
@@ -1189,13 +1204,13 @@ const ACTIONS = {
     await call(`v1/etch/${encodeURIComponent(e.id)}/restore`, { method: "POST", body: { version: n } });
     toast(`Version ${n} is published again.`); await refreshShared(); await VIEWS[S.tab](); await openPeek(e.id, "versions");
   }),
-  "v-sel": el => { S.v.sel = Number(el.dataset.v); S.v.restoring = false; guard(renderVersion); },
-  "v-mode": el => { S.v.mode = el.dataset.v; S.v.restoring = false; guard(renderVersion); },
-  "v-restoring": el => { S.v.restoring = !!el.dataset.v; if (S.v.restoring && S.v.sel) S.v.mode = "since"; guard(renderVersion); },
-  "v-quick": el => { const k = el.dataset.v, d = new Date(); d.setHours(0, 0, 0, 0);
+  "log-sel": el => { S.log.sel = Number(el.dataset.v); S.log.restoring = false; guard(renderChange); },
+  "log-mode": el => { S.log.mode = el.dataset.v; S.log.restoring = false; guard(renderChange); },
+  "log-restoring": el => { S.log.restoring = !!el.dataset.v; if (S.log.restoring && S.log.sel) S.log.mode = "since"; guard(renderChange); },
+  "log-quick": el => { const k = el.dataset.v, d = new Date(); d.setHours(0, 0, 0, 0);
     if (k === "yesterday") d.setDate(d.getDate() - 1); if (k === "week") d.setDate(d.getDate() - 6);
-    S.v.quick = k; S.v.since = k ? d.getTime() / 1000 : null; S.v.sel = 0; S.v.restoring = false; guard(viewVersions); },
-  "v-restore": el => guard(() => restoreScope(el)),
+    S.log.quick = k; S.log.since = k ? d.getTime() / 1000 : null; S.log.sel = 0; S.log.restoring = false; guard(viewChanges); },
+  "log-restore": el => guard(() => restoreScope(el)),
   report: el => guard(async () => { const m = el.closest("details"); if (m) m.open = false; await report(el.dataset.v, el.dataset.format); }),
   copy: el => navigator.clipboard.writeText(el.dataset.v === "brief" ? (S.brief.text || "") : el.dataset.v).then(() => toast("Copied."), () => toast("Copy is not available here.")),
   "s-kind": el => { S.s.kind = el.dataset.v; guard(runSearch); },
@@ -1265,18 +1280,20 @@ document.addEventListener("keydown", e => {
   const items = queueItems(), at = items.findIndex(i => i.id === S.r.sel), cur = items[at], k = e.key.toLowerCase();
   if ((k === "j" || e.key === "ArrowDown") && items[at + 1]) { e.preventDefault(); S.r.sel = items[at + 1].id; S.r.mode = ""; renderQueue(); }
   else if ((k === "k" || e.key === "ArrowUp") && items[at - 1]) { e.preventDefault(); S.r.sel = items[at - 1].id; S.r.mode = ""; renderQueue(); }
-  else if (cur && cur.type === "candidate" && !S.r.mode) {
+  else if (cur && isDraft(cur) && !S.r.mode) {
+    const out = cur.type === "discarded";
     if (k === "p" || k === "a") guard(() => decide([cur.id], "approve", ""));
-    if (k === "d" || k === "r") { e.preventDefault(); S.r.mode = "reject"; renderDetail(); }
+    if (out && k === "b") guard(() => decide([cur.id], "reopen", ""));
+    if (!out && (k === "d" || k === "r")) { e.preventDefault(); S.r.mode = "reject"; renderDetail(); }
     if (k === "e") { e.preventDefault(); S.r.mode = "edit"; renderDetail(); }
   }
 });
 document.addEventListener("change", e => {
-  if (e.target.id === "v-since") { const t = e.target.value ? new Date(e.target.value).getTime() / 1000 : null;
-    Object.assign(S.v, { since: Number.isFinite(t) ? t : null, quick: "", sel: 0, restoring: false }); return guard(viewVersions); }
+  if (e.target.id === "log-since") { const t = e.target.value ? new Date(e.target.value).getTime() / 1000 : null;
+    Object.assign(S.log, { since: Number.isFinite(t) ? t : null, quick: "", sel: 0, restoring: false }); return guard(viewChanges); }
   const f = e.target.dataset.f; if (!f) return;
   if (f === "r-src" || f === "r-wait") { S.r[f.slice(2)] = e.target.value; S.r.sel = null; return guard(viewReview); }
-  if (f === "v-scope") { S.v.scope = e.target.value; S.v.sel = 0; S.v.restoring = false; return guard(viewVersions); }
+  if (f === "log-scope") { S.log.scope = e.target.value; S.log.sel = 0; S.log.restoring = false; return guard(viewChanges); }
   if (f === "u-agent" || f === "u-outcome") { S.u[f.slice(2)] = e.target.value; return guard(viewUsage); }
   if (f === "collection") {
     if (e.target.value && !S.cat.collections.some(c => c.name === e.target.value)) return toast("No collection with that name.");

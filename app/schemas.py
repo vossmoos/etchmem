@@ -615,7 +615,9 @@ class TrainRequest(BaseModel):
 
 
 class ReviewRequest(BaseModel):
-    decision: Literal["approve", "reject"]
+    decision: Literal["approve", "reject", "reopen"] = Field(
+        ..., description="approve publishes; reject discards; reopen moves a discarded "
+                         "statement back to the drafts.")
     note: str | None = Field(None, description="Why. Do not put personal data here.")
 
 
