@@ -216,7 +216,11 @@ class SleepResponse(BaseModel):
     reverse_retired: int = 0
     values_matched: int = 0
     claims_not_reinforcing: int = 0
-    claims_held: int = Field(0, description="Values held for review instead of being used.")
+    claims_held: int = Field(0, description="Values held as drafts instead of being used.")
+    claims_disputed: int = Field(0, description="Changes that validation could not settle; "
+                                                "what is published stays.")
+    claims_reopened: int = Field(0, description="Discarded values shown to a person again.")
+    items_changed: int = Field(0, description="Items of lists formed or changed.")
     entities: dict[str, int] = Field(
         default_factory=dict,
         description="How subjects were identified: entities_by_key / by_alias / "
@@ -251,6 +255,10 @@ class EtchOut(BaseModel):
                     "contradict each other, or hold under different conditions.")
     kind: str | None = Field(None, description="fact | instruction | experience")
     state: str = Field("approved", description="approved | deprecated (no approved value left)")
+    parent_id: str | None = Field(
+        None, description="Set on an item of a list: the list it belongs to.")
+    item_name: str | None = Field(
+        None, description="Set on an item of a list: its name. `current_value` is its content.")
     created_at: float
     updated_at: float
 
@@ -615,6 +623,38 @@ class RetireRequest(BaseModel):
     etch_id: str
     value: str | None = Field(None, description="One value of the belief; left out = all.")
     note: str | None = None
+
+
+class RestoreScopeRequest(BaseModel):
+    """Publish again what a scope said at one of its versions."""
+    scope: str
+    version: int = Field(..., ge=0)
+    note: str | None = None
+
+
+class RestoreBeliefRequest(BaseModel):
+    """Publish again what one belief, or one item of a list, said at one of its
+    own versions."""
+    version: int = Field(..., ge=1)
+    note: str | None = None
+
+
+class UsedBelief(BaseModel):
+    etch_id: str
+    version: int | None = Field(None, description="Left out = the version in force now.")
+
+
+class UsageRequest(BaseModel):
+    """What one run worked from, and how it ended. May be sent more than once
+    for the same `run_id`: beliefs add up, a later outcome replaces."""
+    run_id: str = Field(..., min_length=1, max_length=200,
+                        description="Your id for the run: a job, a ticket, a conversation.")
+    beliefs: list[str | UsedBelief] = Field(
+        default_factory=list, description="Belief ids (`id` in recall, `etch_id` or "
+        "`item_id` in a brief), or {etch_id, version}.")
+    outcome: str | None = Field(None, max_length=40,
+                                description="How the run ended, e.g. success or failure.")
+    note: str | None = Field(None, max_length=2000)
 
 
 class HealthResponse(BaseModel):

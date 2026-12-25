@@ -20,6 +20,7 @@ from app.agents import (
 from app.config import settings
 from app.embeddings import EmbeddingProvider, build_embedder
 from app.governance import Governance
+from app.versions import Versions
 from app.hashing import content_hash
 from app.quotes import QuoteRequest, quotes_for
 from app.text import normalize_value
@@ -114,7 +115,7 @@ def _etch_out(e: Etch, **override) -> EtchOut:
         value_entity_id=e.value_entity_id, details=e.details,
         evidence=e.evidence or None, values=e.values,
         claim_ids=e.claim_ids, source_ids=e.source_ids,
-        state=e.state or E_APPROVED,
+        state=e.state or E_APPROVED, parent_id=e.parent_id, item_name=e.item_name,
         created_at=e.created_at, updated_at=e.updated_at)
     fields.update(override)
     return EtchOut(**fields)
@@ -163,7 +164,7 @@ class _Lazy:
         return getattr(self._built, name)
 
 
-class MemoryService(Governance):
+class MemoryService(Governance, Versions):
     def __init__(
         self,
         embedder: EmbeddingProvider | None = None,
@@ -819,6 +820,23 @@ class MemoryService(Governance):
                 return None
         return self.stores.right.versions(etch_id)
 
+    def items(self, etch_id: str) -> dict | None:
+        """The items of one list, each a belief of its own with its content,
+        state, confidence and version; and how many drafts wait for each.
+        None = no such belief."""
+        right = self.stores.right
+        e = right.get_etch(etch_id)
+        if e is None:
+            return None
+        drafts: dict[str, int] = {}
+        reviews = right.reviews_for_pair(e.entity_id, e.property)
+        for c in self.stores.left.claims_for_pair(e.entity_id, e.property):
+            if reviews.get(c.id, {}).get("state") == R_CANDIDATE:
+                drafts[c.value_norm] = drafts.get(c.value_norm, 0) + 1
+        items = [{**_etch_out(i).model_dump(), "drafts": drafts.get(i.item_key or "", 0)}
+                 for i in right.items_of(etch_id)]
+        return {"etch_id": etch_id, "count": len(items), "items": items}
+
     # ── dossier ────────────────────────────────────────────────────────────────
 
     def dossier(self, etch_id: str, writers: list[str] | None = None) -> DossierResponse | None:
@@ -990,6 +1008,14 @@ class MemoryService(Governance):
                     report.etches_deleted += 1
                 continue
             if head is not None:
+                # The items of a list are rebuilt from what remains: their rows
+                # and versions go, so nothing erased survives in an item's history.
+                for item in right.items_of(etch_id):
+                    report.versions_deleted += right.delete_etch(item.id)
+                # An item's id is built from its name: it leaves the scope
+                # versions and the usage record too.
+                right.forget_in_scope_versions(f"{etch_id}::")
+                right.forget_usage(f"{etch_id}::")
                 report.versions_redacted += right.redact_versions(etch_id, note)
                 head.current_value, head.narrative = ERASED, note
                 head.details, head.values, head.evidence = [], [], {}
@@ -1007,6 +1033,8 @@ class MemoryService(Governance):
                 report.etches_deleted += 1
             right.delete_entity(subj.id)
             right.delete_activity_for(f"{subj.id}::")
+            right.forget_in_scope_versions(f"{subj.id}::")
+            right.forget_usage(f"{subj.id}::")
 
         if refold:
             report.refold = "pending"

@@ -18,8 +18,12 @@ For agents (an agent key, or an admin key):
 For people and operations (an admin key or a UI token):
 
   GET  /v1/catalogue         — how much is known per collection, scope, kind, property
-  GET  /v1/inbox             — what waits for review
-  POST /v1/review/{claim_id} — approve or reject one held value
+  GET  /v1/inbox             — what waits for a person: drafts, disputes, stale beliefs
+  POST /v1/review/{claim_id} — publish (approve) or discard (reject) one draft
+  GET  /v1/versions          — versions of what is published, per scope; /diff compares
+  POST /v1/versions/restore  — publish again what a scope said at an earlier version
+  POST /v1/usage             — a run reports the beliefs it worked from and its outcome
+  GET  /v1/usage             — runs and what each used
   POST /v1/retire            — take a value out of force
   POST /v1/train             — write knowledge directly, as a maintainer
   GET  /v1/changes           — belief changes since a point in time
@@ -38,8 +42,8 @@ For people and operations (an admin key or a UI token):
   GET  /ui                   — the console: knowledge, training, inbox, agents, config
   GET  /explorer             — the Beliefs Explorer report page
 
-An MCP interface with the six agent tools (brief, recall, know, associate,
-remember, record) is mounted at /v1/mcp and /mcp (streamable HTTP). Everything
+An MCP interface with the seven agent tools (brief, recall, know, associate,
+remember, record, report_usage) is mounted at /v1/mcp and /mcp (streamable HTTP). Everything
 else is REST-only on purpose: an agent should not be able to delete memory or
 run operations by mistake.
 
@@ -64,7 +68,8 @@ from app.schemas import (
     ContextResponse, DossierResponse, ValueListResponse,
     EtchListResponse, ExportResponse, ForgetRequest, ForgetResponse, HealthResponse,
     HistoryResponse, KnowledgeResponse, RecallRequest, RecallResponse, RememberRequest,
-    RememberResponse, RetireRequest, ReviewRequest, SignalRecordResponse, SleepResponse,
+    RememberResponse, RestoreBeliefRequest, RestoreScopeRequest, RetireRequest, ReviewRequest,
+    UsageRequest, SignalRecordResponse, SleepResponse,
     StatsResponse, TrainRequest, VersionOut,
 )
 from app.mcp_server import mcp as mcp_server
@@ -365,17 +370,81 @@ def values(scope: list[str] | None = Query(default=None),
 def brief(collection: list[str] | None = Query(default=None),
           kind: list[str] | None = Query(default=None),
           scope: list[str] | None = Query(default=None),
-          subject: str | None = None) -> dict:
+          subject: str | None = None, run_id: str | None = None) -> dict:
     """The complete set of instructions the caller may use — exhaustive, not
-    ranked, approved values only — grouped by subject, with a `version` that
-    changes exactly when the content does and a `text` ready for a prompt.
+    ranked, approved values only — grouped by subject, with a `text` ready for
+    a prompt. `version` names the version of each scope it was read from
+    (`outreach@12`); `digest` changes exactly when the content does. With
+    `run_id`, what was handed out is recorded as used by that run.
 
     `kind` defaults to `instruction`; add `experience` (or `fact`) to include
     those. Load it at the start of a task; use `recall` for everything else."""
     p = access.current()
     kinds = access._names(kind) or ["instruction"]
     reader = access.access_for(p, collection) if (p.is_agent or collection) else None
-    return get_service().brief(access=reader, kinds=tuple(kinds), scope=scope, subject=subject)
+    return get_service().brief(access=reader, kinds=tuple(kinds), scope=scope, subject=subject,
+                               run_id=None if p.preview else run_id, agent=p.actor)
+
+
+# ── versions of what is published ────────────────────────────────────────────
+
+@router.get("/versions")
+def versions(scope: str | None = None, limit: int = 50) -> dict:
+    """Without `scope`: the current version of every scope. With it: that
+    scope's history, newest first. A scope gets its next version each time its
+    published knowledge changes; what changes in one action is one version."""
+    _admin()
+    return get_service().scope_versions(scope, limit=max(1, min(int(limit), 1000)))
+
+
+@router.get("/versions/diff")
+def versions_diff(scope: str, base: int = Query(..., alias="from", ge=0),
+                  head: int | None = Query(default=None, alias="to", ge=0)) -> dict:
+    """What differs in a scope between two of its versions (`to` defaults to
+    the current one): beliefs added, changed and retired, each as it stood
+    before and after."""
+    _admin()
+    out = get_service().compare_versions(scope, base, head)
+    if out is None:
+        raise HTTPException(status_code=404, detail="no such version of this scope")
+    return out
+
+
+@router.post("/versions/restore")
+def versions_restore(req: RestoreScopeRequest) -> dict:
+    """Publish again what a scope said at an earlier version. It becomes the
+    next version; nothing in between is lost."""
+    p = _admin()
+    out = get_service().restore_scope(req.scope, req.version, by=p.actor, note=req.note)
+    if out is None:
+        raise HTTPException(status_code=404, detail="no such version of this scope")
+    return out
+
+
+# ── usage: which run worked from which knowledge ─────────────────────────────
+
+@router.post("/usage")
+def report_usage(req: UsageRequest) -> dict:
+    """A run reports the beliefs it worked from and, when known, how it ended.
+    Ids and versions only; the run's own data stays with the agent."""
+    p = access.current()
+    if p.preview:
+        raise HTTPException(status_code=403, detail="a preview is read-only")
+    return get_service().report_usage(
+        run_id=req.run_id, agent=p.actor,
+        beliefs=[b if isinstance(b, str) else b.model_dump() for b in req.beliefs],
+        outcome=req.outcome, note=req.note)
+
+
+@router.get("/usage")
+def usage(etch_id: str | None = None, run_id: str | None = None, agent: str | None = None,
+          outcome: str | None = None, limit: int = 100, offset: int = 0) -> dict:
+    """Runs, newest first, with the beliefs each used and the version of each
+    scope at the time. `etch_id` narrows to the runs that used one belief (for
+    a list: any of its items) and adds a summary by outcome."""
+    _admin()
+    return get_service().usage(etch_id=etch_id, run_id=run_id, agent=agent, outcome=outcome,
+                               limit=max(1, min(int(limit), 1000)), offset=max(0, int(offset)))
 
 
 @router.get("/catalogue")
@@ -561,6 +630,32 @@ def erasures() -> dict:
     """Every erasure performed: id, time, reason and counts. No personal data."""
     _admin()
     return {"erasures": get_service().stores.right.erasures()}
+
+
+@router.post("/etch/{etch_id:path}/restore")
+def restore_belief(etch_id: str, req: RestoreBeliefRequest) -> dict:
+    """Publish again what one belief, or one item of a list, said at one of its
+    versions. It becomes its next version."""
+    p = _admin()
+    try:
+        out = get_service().restore_belief(etch_id, req.version, by=p.actor, note=req.note)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"Unknown etch or version: {etch_id}")
+    return out
+
+
+@router.get("/etch/{etch_id:path}/items")
+def items(etch_id: str) -> dict:
+    """The items of a list (a `multi` property): each a belief of its own, with
+    its content, state, confidence, version and the drafts waiting for it. An
+    item's id works on `history`, `dossier`, `trace` and `report`."""
+    _admin()
+    out = get_service().items(etch_id)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"Unknown etch: {etch_id}")
+    return out
 
 
 @router.get("/etch/{etch_id:path}/history", response_model=HistoryResponse)

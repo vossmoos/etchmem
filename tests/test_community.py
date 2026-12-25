@@ -387,10 +387,15 @@ def test_a_rejection_is_remembered_when_the_value_is_stated_again(svc):
     svc.sleep()
     item = _client("k-admin").get("/v1/inbox").json()["items"][0]
     _client("k-admin").post(f"/v1/review/{item['id']}", json={"decision": "reject"})
-    for n in range(3):
+    for n in range(2):
         c.post("/v1/remember", json={"data": f"rule-emoji #{n}", "extract_mode": "immediate"})
         assert svc.sleep()["claims_held"] == 0
     assert _client("k-admin").get("/v1/inbox").json()["total"] == 0
+    assert c.get("/v1/brief").json()["count"] == 0
+    # Stated a third time since, it is shown to a person again, and stays out.
+    c.post("/v1/remember", json={"data": "rule-emoji #2", "extract_mode": "immediate"})
+    assert svc.sleep()["claims_reopened"] == 1
+    assert _client("k-admin").get("/v1/inbox").json()["items"][0]["waiting_for"] == "reopened"
     assert c.get("/v1/brief").json()["count"] == 0
     assert _client("k-admin").post("/v1/review/nope", json={"decision": "reject"}
                                    ).status_code == 404
@@ -544,7 +549,8 @@ def test_mcp_tools_answer_for_the_agent_behind_the_key(svc, monkeypatch):
 
         assert _mcp(c, None).status_code == 401
         names = {t["name"] for t in _mcp(c, "k-reader").json()["result"]["tools"]}
-        assert names == {"brief", "recall", "know", "associate", "remember", "record"}
+        assert names == {"brief", "recall", "know", "associate", "remember", "record",
+                         "report_usage"}
 
 
 # ── upgrade ──────────────────────────────────────────────────────────────────

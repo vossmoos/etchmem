@@ -20,7 +20,7 @@ from app.agents import (                               # noqa: E402
 from app.embeddings import FakeEmbedding               # noqa: E402
 from app.service import MemoryService                  # noqa: E402
 
-EXPECTED_TOOLS = {"brief", "recall", "know", "associate", "remember", "record"}
+EXPECTED_TOOLS = {"brief", "recall", "know", "associate", "remember", "record", "report_usage"}
 
 
 class StubExtractor(ClaimExtractor):

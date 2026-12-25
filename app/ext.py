@@ -99,8 +99,14 @@ KIND_INSTRUCTION = "instruction"  # how to act: rules from a maintainer or learn
 KIND_EXPERIENCE = "experience"    # what worked or failed, from outcomes
 KINDS = (KIND_FACT, KIND_INSTRUCTION, KIND_EXPERIENCE)
 
-REVIEW_AUTO = "auto"              # usable as soon as it is folded
-REVIEW_REQUIRED = "required"      # waits in the inbox until someone approves it
+REVIEW_AUTO = "auto"              # validated automatically
+REVIEW_CHANGES = "changes"        # new knowledge automatically; a change to what is published waits for a person
+REVIEW_REQUIRED = "required"      # everything waits until someone publishes it
+REVIEW_MODES = (REVIEW_AUTO, REVIEW_CHANGES, REVIEW_REQUIRED)
+
+# Statements that must arrive after a discard before the value is put in front
+# of a person again. 0 = a discard is final.
+REOPEN_AFTER_DEFAULT = 3
 
 # A deposit source with this prefix is a person training the memory in the UI:
 # what it states needs no further approval.
@@ -142,6 +148,12 @@ class PropSpec:
     # auto | required. `required`: a new or changed value is held as a proposal
     # until approved; what agents read stays the approved version.
     review: str = REVIEW_AUTO
+    # True when the file names `review` itself (else it is the kind's default,
+    # which review.yaml may replace).
+    review_set: bool = False
+    # Signals after a discard that reopen the value as a draft. None = the
+    # default of review.yaml (or the built-in one); 0 = never.
+    reopen_after_signals: int | None = None
     # With `review: auto`: a value is used once this many independent sources
     # and this many signals state it. 1 and 1 = at once.
     auto_min_sources: int = 1
@@ -155,10 +167,41 @@ class ReviewPolicy:
     mode: str = REVIEW_AUTO
     min_sources: int = 1
     min_signals: int = 1
+    reopen_after: int = REOPEN_AFTER_DEFAULT
 
     @property
     def gated(self) -> bool:
-        return self.mode == REVIEW_REQUIRED or self.min_sources > 1 or self.min_signals > 1
+        return self.mode != REVIEW_AUTO or self.min_sources > 1 or self.min_signals > 1
+
+
+@dataclass(frozen=True)
+class ScopeReview:
+    """Review settings of the scopes a pattern matches (review.yaml)."""
+    pattern: str
+    kinds: dict[str, str] = field(default_factory=dict)        # kind or "*" -> mode
+    properties: dict[str, str] = field(default_factory=dict)   # property -> mode
+    reopen_after_signals: int | None = None
+
+
+@dataclass(frozen=True)
+class ReviewRules:
+    """review.yaml: how knowledge is validated, per kind and per scope.
+
+    The most specific setting applies: a property within a scope, a kind within
+    a scope, the property in the vocabulary, the default for the kind.
+    """
+    defaults: dict[str, str] = field(default_factory=dict)     # kind -> mode
+    reopen_after_signals: int | None = None
+    scopes: tuple[ScopeReview, ...] = ()
+
+    def scope_rule(self, scope: str | None) -> ScopeReview | None:
+        if not scope:
+            return None
+        import fnmatch
+        for rule in self.scopes:                 # file order; the first match applies
+            if fnmatch.fnmatchcase(scope, rule.pattern):
+                return rule
+        return None
 
 
 @dataclass(frozen=True)
@@ -228,6 +271,7 @@ class ExtRegistry:
     specs: list[PropSpec] = field(default_factory=list)
     entities: list[EntitySpec] = field(default_factory=list)
     sources: list[SourceSpec] = field(default_factory=list)
+    rules: ReviewRules = field(default_factory=ReviewRules)
 
     # ── sources ────────────────────────────────────────────────────────────
 
@@ -436,12 +480,31 @@ class ExtRegistry:
     def properties_of_kind(self, kind: str) -> list[str]:
         return sorted(s.name for s in self.specs if s.knowledge == kind)
 
-    def review_policy(self, property: str) -> ReviewPolicy:
+    def review_policy(self, property: str, scope: str | None = None) -> ReviewPolicy:
+        """How a value of this property is validated in this scope."""
         spec = self.by_name.get(property)
-        if spec is None:
-            return ReviewPolicy()
-        return ReviewPolicy(spec.review, max(1, spec.auto_min_sources),
-                            max(1, spec.auto_min_signals))
+        kind = spec.knowledge if spec else KIND_FACT
+        rules, rule = self.rules, self.rules.scope_rule(scope)
+        if rule is not None and property in rule.properties:
+            mode = rule.properties[property]
+        elif rule is not None and (kind in rule.kinds or "*" in rule.kinds):
+            mode = rule.kinds.get(kind) or rule.kinds["*"]
+        elif spec is not None and spec.review_set:
+            mode = spec.review
+        elif kind in rules.defaults:
+            mode = rules.defaults[kind]
+        else:
+            mode = spec.review if spec else REVIEW_AUTO
+        if rule is not None and rule.reopen_after_signals is not None:
+            reopen = rule.reopen_after_signals
+        elif spec is not None and spec.reopen_after_signals is not None:
+            reopen = spec.reopen_after_signals
+        elif rules.reopen_after_signals is not None:
+            reopen = rules.reopen_after_signals
+        else:
+            reopen = REOPEN_AFTER_DEFAULT
+        return ReviewPolicy(mode, max(1, spec.auto_min_sources) if spec else 1,
+                            max(1, spec.auto_min_signals) if spec else 1, max(0, reopen))
 
     def approves(self, source: str | None) -> bool:
         """May this source put a value in force without review?"""
@@ -493,14 +556,18 @@ def _coerce_spec(raw: dict, domain: str) -> PropSpec:
     preset = knowledge in (KIND_INSTRUCTION, KIND_EXPERIENCE) and not raw.get("relation")
     match = str(raw.get("match", MATCH_MEANING if preset else "")).strip().lower()
     review = str(raw.get("review", "") or "").strip().lower()
-    if review not in (REVIEW_AUTO, REVIEW_REQUIRED):
+    review_set = review in REVIEW_MODES
+    if not review_set:
         review = REVIEW_REQUIRED if knowledge == KIND_INSTRUCTION else REVIEW_AUTO
+    reopen = raw.get("reopen_after_signals")
     return PropSpec(
         name=str(raw["name"]).strip(),
         description=str(raw.get("description", "")).strip(),
         kind="property" if kind in KINDS else kind,
         knowledge=knowledge,
         review=review,
+        review_set=review_set,
+        reopen_after_signals=None if reopen is None else max(0, _int(reopen, 0)),
         auto_min_sources=_int(raw.get("auto_min_sources"), 1),
         auto_min_signals=_int(raw.get("auto_min_signals"), 1),
         stale_after_days=_float(raw.get("stale_after_days"), 0.0),
@@ -625,8 +692,9 @@ def read_extensions(path: str | None, problems: list[str] | None = None) -> ExtR
                 bad(f"ext/{name}: property {raw['name']}: unknown kind {kind!r} "
                     f"(use {', '.join(KINDS)})")
             review = str(raw.get("review", "") or "").strip().lower()
-            if review and review not in (REVIEW_AUTO, REVIEW_REQUIRED):
-                bad(f"ext/{name}: property {raw['name']}: review must be auto or required")
+            if review and review not in REVIEW_MODES:
+                bad(f"ext/{name}: property {raw['name']}: review must be auto, changes "
+                    "or required")
             spec = _coerce_spec(raw, domain)
             props[spec.name] = spec
         for raw in doc.get("entities") or []:

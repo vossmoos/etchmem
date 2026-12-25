@@ -41,7 +41,8 @@ from typing import Callable
 
 import yaml
 
-from app.ext import KINDS, ExtRegistry, read_extensions
+from app.ext import (KINDS, REVIEW_MODES, ExtRegistry, ReviewRules, ScopeReview,
+                     read_extensions)
 
 log = logging.getLogger("etchmem.config")
 
@@ -255,6 +256,85 @@ def _agents(doc: dict, collections: dict[str, Collection],
     return out
 
 
+def _mode(value, where: str, problems: list[str]) -> str | None:
+    mode = str(value or "").strip().lower()
+    if mode in REVIEW_MODES:
+        return mode
+    problems.append(f"review.yaml: {where}: must be one of {', '.join(REVIEW_MODES)}")
+    return None
+
+
+def _count(value, where: str, problems: list[str]) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        problems.append(f"review.yaml: {where}: must be a whole number, 0 or more")
+        return None
+    return value
+
+
+def _review(doc: dict, registry: ExtRegistry, problems: list[str]) -> ReviewRules:
+    """review.yaml: `defaults` per kind, and `scopes` with a kind (or `*`) and
+    `properties` each. Optional; without it the vocabulary decides alone."""
+    known = {s.name for s in registry.specs}
+    defaults: dict[str, str] = {}
+    raw = doc.get("defaults") or {}
+    if not isinstance(raw, dict):
+        problems.append("review.yaml: `defaults` must be a mapping")
+        raw = {}
+    reopen = _count(raw.get("reopen_after_signals"), "defaults.reopen_after_signals", problems)
+    for key, value in raw.items():
+        if key == "reopen_after_signals":
+            continue
+        if key not in KINDS:
+            problems.append(f"review.yaml: defaults: unknown kind {key!r} "
+                            f"(use {', '.join(KINDS)})")
+            continue
+        mode = _mode(value, f"defaults.{key}", problems)
+        if mode:
+            defaults[key] = mode
+    scopes: list[ScopeReview] = []
+    raw = doc.get("scopes") or {}
+    if not isinstance(raw, dict):
+        problems.append("review.yaml: `scopes` must be a mapping of scope to settings")
+        raw = {}
+    for pattern, body in raw.items():
+        pattern = str(pattern)
+        if not isinstance(body, dict):
+            problems.append(f"review.yaml: scopes.{pattern}: must be a mapping")
+            continue
+        kinds: dict[str, str] = {}
+        props: dict[str, str] = {}
+        for key, value in body.items():
+            where = f"scopes.{pattern}.{key}"
+            if key == "reopen_after_signals":
+                continue
+            if key == "properties":
+                if not isinstance(value, dict):
+                    problems.append(f"review.yaml: {where}: must be a mapping")
+                    continue
+                for prop, m in value.items():
+                    if known and str(prop) not in known:
+                        problems.append(f"review.yaml: {where}: property {prop!r} is not "
+                                        "declared in ext/")
+                    mode = _mode(m, f"{where}.{prop}", problems)
+                    if mode:
+                        props[str(prop)] = mode
+                continue
+            if key != "*" and key not in KINDS:
+                problems.append(f"review.yaml: {where}: unknown kind "
+                                f"(use {', '.join(KINDS)} or \"*\")")
+                continue
+            mode = _mode(value, where, problems)
+            if mode:
+                kinds[str(key)] = mode
+        scopes.append(ScopeReview(
+            pattern=pattern, kinds=kinds, properties=props,
+            reopen_after_signals=_count(body.get("reopen_after_signals"),
+                                        f"scopes.{pattern}.reopen_after_signals", problems)))
+    return ReviewRules(defaults=defaults, reopen_after_signals=reopen, scopes=tuple(scopes))
+
+
 def read_folder(config_dir: str | None, ext_dir: str | None,
                 mode: str = MODE_FOLDER) -> tuple[Snapshot, list[str]]:
     """Everything a configuration folder declares, and what is wrong with it."""
@@ -268,6 +348,9 @@ def read_folder(config_dir: str | None, ext_dir: str | None,
         agents = _agents(
             _read_yaml(_first(config_dir, "agents"), "agents.yaml", problems),
             collections, problems)
+        registry.rules = _review(
+            _read_yaml(_first(config_dir, "review"), "review.yaml", problems),
+            registry, problems)
         known = {s.name for s in registry.specs}
         for c in collections.values():
             for p in c.properties:

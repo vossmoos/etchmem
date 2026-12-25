@@ -32,7 +32,10 @@ from typing import Any
 from app.config import settings
 from app.ext import KIND_INSTRUCTION, KINDS, MAINTAINER_PREFIX, REVIEW_REQUIRED, load_extensions
 from app.quotes import excerpt
-from app.stores import C_NEW, E_APPROVED, R_APPROVED, R_CANDIDATE, R_REJECTED
+from app.stores import (
+    C_NEW, E_APPROVED, R_APPROVED, R_CANDIDATE, R_REJECTED, WAIT_DISPUTED, WAIT_EVIDENCE,
+    WAIT_PERSON, WAIT_REOPENED, item_id,
+)
 from app.text import normalize_value
 
 log = logging.getLogger("etchmem.governance")
@@ -91,12 +94,19 @@ class Governance:
                 b["detail"], b["at"] = c.detail, c.event_time
         return out
 
-    def _refold(self) -> str:
+    def _refold(self, by: str | None = None, action: str = "consolidation",
+                note: str | None = None) -> str:
         """Fold what changed now; "pending" when no model is reachable for a
-        belief that needs one (the worker folds it later)."""
+        belief that needs one (the worker folds it later). With `by`, what
+        changes is published under that person's name."""
         from app.worker import TickSummary
         try:
-            self._get_pipeline().fold_pass(TickSummary())
+            pipeline = self._get_pipeline()
+            if by:
+                with pipeline.publishing(by, action, note):
+                    pipeline.fold_pass(TickSummary())
+            else:
+                pipeline.fold_pass(TickSummary())
             return "done"
         except Exception:
             log.exception("fold after a review decision failed; the worker will retry")
@@ -110,11 +120,14 @@ class Governance:
     # ── brief ───────────────────────────────────────────────────────────────
 
     def brief(self, *, access=None, kinds=(KIND_INSTRUCTION,), scope=None,
-              subject: str | None = None) -> dict:
+              subject: str | None = None, run_id: str | None = None,
+              agent: str | None = None) -> dict:
         """Everything of these kinds the reader may see, grouped by subject.
 
-        Exhaustive, approved values only. `version` changes exactly when the
-        content does, so a run can record which rules it worked from."""
+        Exhaustive, approved values only. `version` names the version of each
+        scope it was read from (`outreach@12`); `digest` changes exactly when
+        the content of this brief does. With `run_id`, what was handed out is
+        recorded as used by that run."""
         from app.configstream import stream
         from app.service import _scopes
         kinds = tuple(k for k in (kinds or (KIND_INSTRUCTION,)) if k in KINDS) or (KIND_INSTRUCTION,)
@@ -137,10 +150,14 @@ class Governance:
             labels = [(v["value"], v.get("weight", 0.0)) for v in active] or \
                      [(e.current_value, 1.0)]
             by_norm = claims.get((e.entity_id, e.property), {})
+            own = ({i.item_key: i for i in self.stores.right.items_of(e.id, False)}
+                   if e.property in settings.multi_value_set else {})
             for label, weight in labels:
                 ev = by_norm.get(normalize_value(label), {})
+                item = own.get(normalize_value(label))
                 sec["items"].append({
-                    "etch_id": e.id, "property": e.property,
+                    "etch_id": e.id, "item_id": item.id if item else None,
+                    "belief_version": (item or e).version, "property": e.property,
                     "kind": registry.kind_of(e.property), "label": label,
                     "text": wording.get(normalize_value(label), "") or ev.get("detail", ""),
                     "origin": _origin(ev.get("sources")),
@@ -152,7 +169,19 @@ class Governance:
         digest = hashlib.sha256(json.dumps(
             [[s["subject_id"], [[i["property"], i["label"], i["text"]] for i in s["items"]]]
              for s in out], sort_keys=True).encode()).hexdigest()[:12]
-        return {"version": digest, "config": stream.current().version,
+        right = self.stores.right
+        scope_versions = {s: right.scope_version(s)
+                          for s in sorted({sec["scope"] or "" for sec in out})}
+        if run_id and out:
+            try:
+                self.report_usage(run_id=run_id, agent=agent or "", beliefs=[
+                    {"etch_id": i["item_id"] or i["etch_id"], "version": i["belief_version"]}
+                    for sec in out for i in sec["items"]])
+            except Exception:
+                log.exception("usage of a brief was not recorded")
+        return {"version": ",".join(f"{s or '-'}@{n}" for s, n in scope_versions.items()),
+                "scope_versions": scope_versions, "digest": digest,
+                "config": stream.current().version,
                 "generated_at": time.time(), "kinds": list(kinds),
                 "count": sum(len(s["items"]) for s in out), "sections": out,
                 "text": self._brief_text(out)}
@@ -210,9 +239,30 @@ class Governance:
                 head = right.get_etch(f"{c.entity_id}::{c.property}")
                 sigs = [evidence[sid] for sid in c.evidence_signal_ids if sid in evidence]
                 newest = max(sigs, key=lambda s: (s.event_at, s.created_at)) if sigs else None
-                policy = registry.review_policy(c.property)
-                if policy.mode == REVIEW_REQUIRED:
+                policy = registry.review_policy(c.property, c.scope)
+                # A list item is a belief of its own: show its content, not the list.
+                listed = c.property in settings.multi_value_set
+                item = (right.get_etch(item_id(f"{c.entity_id}::{c.property}", c.value_norm))
+                        if listed else None)
+                if item is not None and item.state == E_APPROVED:
+                    head = item
+                published = (item is not None and item.state == E_APPROVED) if listed else (
+                    head is not None and head.state == E_APPROVED)
+                why = r.get("reason") or (
+                    WAIT_PERSON if policy.mode == REVIEW_REQUIRED else WAIT_EVIDENCE)
+                if why == WAIT_REOPENED:
+                    since = r.get("decided_at") or 0.0
+                    again = sum(1 for s in sigs if s.created_at > since)
+                    reason = (f"Discarded earlier ({r.get('note') or 'no note'}); stated "
+                              f"{again} more time{'s' if again != 1 else ''} since.")
+                elif why == WAIT_DISPUTED:
+                    reason = ("It contradicts what is published, and automatic validation "
+                              "could not settle which holds.")
+                elif why == WAIT_PERSON and policy.mode == REVIEW_REQUIRED:
                     reason = "This property requires approval."
+                elif why == WAIT_PERSON:
+                    reason = ("It changes what is published; a change to this property "
+                              "needs a person.")
                 elif sigs and all((s.metadata or {}).get("capture") == "record" for s in sigs):
                     reason = (f"Only recorded so far ({len(sigs)} of "
                               f"{settings.record_min_signals} signals); nobody asked to keep it.")
@@ -228,9 +278,17 @@ class Governance:
                     "scope": c.scope, "value": c.value, "detail": c.detail or "",
                     "polarity": c.polarity, "sources": c.sources,
                     "signals": len(c.evidence_signal_ids), "reason": reason,
+                    "waiting_for": why,
+                    "change": bool(published),
+                    "item_id": item.id if item is not None else None,
                     "current": (None if head is None or head.state != E_APPROVED else
-                                {"value": head.current_value, "details": head.details,
-                                 "version": head.version}),
+                                {"value": head.item_name or head.current_value,
+                                 # An item: its content, when it has one beside its name.
+                                 "text": (head.current_value if head.parent_id and
+                                          normalize_value(head.current_value)
+                                          != normalize_value(head.item_name or "") else ""),
+                                 "is_item": bool(head.parent_id),
+                                 "details": head.details, "version": head.version}),
                     "quote": (None if newest is None else {
                         "signal_id": newest.id, "source": newest.source,
                         "actor": {} if hidden else dict(newest.actor or {}),
@@ -305,9 +363,15 @@ class Governance:
         right.set_review(c.id, entity_id=c.entity_id, prop=c.property, scope=c.scope,
                          state=state, decided_by=by, note=note)
         left.set_claims_status([c.id], C_NEW)
+        replaced = 0
+        if state == R_APPROVED:
+            from app.worker import supersede
+            replaced = supersede(self.stores, c, by=by)
         etch_id = f"{c.entity_id}::{c.property}"
-        self._log(by, f"review.{decision}", etch_id, claim_id=c.id, polarity=c.polarity)
-        return {"claim_id": c.id, "etch_id": etch_id, "state": state, "refold": self._refold()}
+        self._log(by, f"review.{decision}", etch_id, claim_id=c.id, polarity=c.polarity,
+                  replaced=replaced)
+        return {"claim_id": c.id, "etch_id": etch_id, "state": state,
+                "refold": self._refold(by, decision, note)}
 
     def retire(self, etch_id: str, value: str | None = None, *, by: str,
                note: str | None = None) -> dict | None:
@@ -327,7 +391,7 @@ class Governance:
         left.set_claims_status([c.id for c in hit], C_NEW)
         self._log(by, "retire", etch_id, values=len(hit))
         return {"etch_id": etch_id, "retired": len(hit),
-                "refold": self._refold() if hit else "none"}
+                "refold": self._refold(by, "retire", note) if hit else "none"}
 
     # ── training ────────────────────────────────────────────────────────────
 
@@ -359,10 +423,12 @@ class Governance:
         if not registry.accept(property=property, value=label, entity_type=subject_type):
             raise ValueError(f"{property} does not allow the value {label!r} "
                              f"for a subject of type {subject_type}")
-        out = self._get_pipeline().teach(
-            scope=scope, subject=subject.strip(), subject_type=subject_type or "topic",
-            prop=property.strip(), value=label, detail=text if text and text != label else None,
-            source=source, actor=actor)
+        pipeline = self._get_pipeline()
+        with pipeline.publishing(by, "train"):
+            out = pipeline.teach(
+                scope=scope, subject=subject.strip(), subject_type=subject_type or "topic",
+                prop=property.strip(), value=label,
+                detail=text if text and text != label else None, source=source, actor=actor)
         self._log(by, "train", out["etch_id"], scope=scope)
         return {"mode": "direct", **out}
 
@@ -389,7 +455,7 @@ class Governance:
             sc["by_kind"][kind] += 1
             pr = props.setdefault(e.property, {
                 "property": e.property, "kind": kind, "count": 0,
-                "review": registry.review_policy(e.property).mode,
+                "review": registry.review_policy(e.property, e.scope).mode,
                 "declared": e.property in registry.by_name})
             pr["count"] += 1
             for c in cols:
@@ -527,18 +593,23 @@ class Governance:
             return None
         registry = load_extensions()
         ent = right.get_entity(e.entity_id)
-        policy = registry.review_policy(e.property)
+        policy = registry.review_policy(e.property, e.scope)
         reviews = right.reviews_for_pair(e.entity_id, e.property)
         in_force = set(e.claim_ids)
         claims = []
-        for c in sorted(left.claims_for_pair(e.entity_id, e.property), key=lambda c: c.created_at):
+        about = left.claims_for_pair(e.entity_id, e.property)
+        if e.item_key:                               # one item of a list: its statements only
+            about = [c for c in about if c.value_norm == e.item_key]
+        for c in sorted(about, key=lambda c: c.created_at):
             r = reviews.get(c.id) or {}
             claims.append({**_claim_out(c).model_dump(),
                            "in_force": c.id in in_force,
                            "review": {"state": r.get("state") or ("approved" if c.id in in_force
                                                                  else "not_reviewed"),
                                       "decided_by": r.get("decided_by"),
-                                      "decided_at": r.get("decided_at"), "note": r.get("note")}})
+                                      "decided_at": r.get("decided_at"), "note": r.get("note"),
+                                      "waiting_for": (r.get("reason")
+                                                      if r.get("state") == R_CANDIDATE else None)}})
         hidden = settings.claims_anonymization
         sig_ids = sorted({sid for c in claims for sid in c["evidence_signal_ids"]}
                          | set(e.source_ids))
@@ -663,7 +734,14 @@ class Governance:
                 "match": s.match, "detail": s.detail, "values": list(s.values or ()),
                 "entity_types": list(s.entity_types or ()),
                 "auto_min_sources": s.auto_min_sources, "auto_min_signals": s.auto_min_signals,
-                "stale_after_days": s.stale_after_days} for s in reg.specs],
+                "stale_after_days": s.stale_after_days,
+                "reopen_after_signals": s.reopen_after_signals} for s in reg.specs],
+            "review": {
+                "defaults": dict(reg.rules.defaults),
+                "reopen_after_signals": reg.rules.reopen_after_signals,
+                "scopes": [{"scope": r.pattern, **r.kinds, "properties": dict(r.properties),
+                            "reopen_after_signals": r.reopen_after_signals}
+                           for r in reg.rules.scopes]},
             "entities": [{"type": e.type, "description": e.description, "match": e.match,
                           "ignore": e.ignore} for e in reg.entities],
             "sources": [{"name": s.name, "trust": s.trust, "approves": s.approves,

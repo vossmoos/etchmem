@@ -16,12 +16,18 @@ def source_set_hash(source_ids: Iterable[str]) -> str:
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()
 
 
-def claim_hash(entity_id: str, prop: str, value_norm: str, polarity: str) -> str:
+def claim_hash(entity_id: str, prop: str, value_norm: str, polarity: str,
+               content: str = "") -> str:
     """
     Identity of a claim = (entity, property, normalized value, polarity).
 
     Two signals asserting the same thing produce the SAME claim id, so they
     are recorded as corroboration (counted), not duplicated.
+
+    `content` is set for an item of a list that is stated with a content other
+    than the one it was first stated with: the same item, another statement.
     """
     key = f"{entity_id}|{prop}|{value_norm}|{polarity}"
+    if content:
+        key += f"|{content}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()

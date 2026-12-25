@@ -1,5 +1,5 @@
 """
-MCP interface — the six tools an agent needs, and nothing it does not.
+MCP interface — the seven tools an agent needs, and nothing it does not.
 
 Mounted into the FastAPI app at /mcp and /v1/mcp (streamable HTTP, stateless,
 JSON responses), so one process serves both REST and MCP. Point any MCP client
@@ -14,6 +14,7 @@ Tools:
   associate  — beliefs for a phrase, their subjects, and what those connect to
   remember   — deposit something worth keeping
   record     — deposit what happened (passive capture), for later consolidation
+  report_usage — say which beliefs a task worked from and how it ended
 
 What an agent sees is decided by its key: the collections it was granted in
 agents.yaml, approved knowledge only. Its deposits are stamped with its own
@@ -38,7 +39,8 @@ mcp = FastMCP(
         "Use `recall` to search what is known by wording, `know` for everything about "
         "one named subject, and `associate` when you cannot name the subject. Deposit "
         "facts, decisions and outcomes worth keeping with `remember`; deposit what "
-        "happened (a transcript, a tool result) with `record`. You see only approved "
+        "happened (a transcript, a tool result) with `record`. When a task ends, say "
+        "which beliefs it worked from and how it ended with `report_usage`. You see only approved "
         "knowledge in the collections you were granted; a belief marked contested is "
         "an open question, not a fact."
     ),
@@ -91,6 +93,7 @@ def brief(
     include_experience: bool = False,
     scope: str | list[str] | None = None,
     subject: str | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """The complete set of instructions that apply to you: rules written by a
     maintainer and rules learned from experience that a person approved.
@@ -99,13 +102,41 @@ def brief(
     search: nothing is left out for ranking badly. `text` is the brief as plain
     text; `sections` the same per subject, each item with its `origin`
     (maintainer or learned) and how many `signals` support it. `version`
-    changes exactly when the content does: quote it when you report what you
-    worked from. `include_experience` adds what worked and what failed.
-    `collection`, `scope` and `subject` narrow it."""
+    names the version of the knowledge you read: quote it when you report what
+    you worked from. Give `run_id` (your id for this task) and the brief is
+    recorded as used by that run; report how the run ended with `report_usage`.
+    `include_experience` adds what worked and what failed. `collection`,
+    `scope` and `subject` narrow it."""
     p = access.current()
     kinds = ("instruction", "experience") if include_experience else ("instruction",)
     reader = access.access_for(p, collection) if (p.is_agent or collection) else None
-    return _svc().brief(access=reader, kinds=kinds, scope=scope, subject=subject)
+    return _svc().brief(access=reader, kinds=kinds, scope=scope, subject=subject,
+                        run_id=None if p.preview else run_id, agent=p.actor)
+
+
+@mcp.tool()
+def report_usage(
+    run_id: str,
+    beliefs: list[str] | None = None,
+    outcome: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Say which knowledge a task worked from and how it ended.
+
+    `run_id` is your id for the task (the same one you gave `brief`, if you
+    did). `beliefs` are the ids of what you actually relied on: `id` of a
+    `recall` or `know` result, `item_id` or `etch_id` of a brief item.
+    `outcome` is how the task ended, in one word: `success`, `failure`, or
+    your own. Call it again for the same run to add beliefs or set the outcome.
+    People use this to see which knowledge is behind good and bad results."""
+    p = access.current()
+    if p.preview:
+        return {"error": "a preview is read-only"}
+    try:
+        return _svc().report_usage(run_id=run_id, agent=p.actor, beliefs=beliefs or [],
+                                   outcome=outcome, note=note)
+    except ValueError as e:
+        return {"error": str(e)}
 
 
 @mcp.tool()
