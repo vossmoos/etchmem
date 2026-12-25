@@ -236,6 +236,25 @@
   .item .acts { display: flex; gap: 6px; margin-top: 8px; opacity: 0; transition: opacity .12s; }
   .item:hover .acts, .item:focus-within .acts { opacity: 1; }
 
+  /* drafts, versions, usage */
+  ins { background: var(--ok-bg); color: var(--ok); text-decoration: none; border-radius: 3px; padding: 0 1px; }
+  del { background: var(--bad-bg); color: var(--bad); border-radius: 3px; padding: 0 1px; }
+  .difftext { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+  .it { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  .it + .it { margin-top: 8px; }
+  .it:hover, .it:focus-visible { background: var(--sunken); }
+  .it.off .val { opacity: .6; }
+  .chg { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+  .chg:last-child { border-bottom: 0; }
+  .chg .vs { margin-top: 10px; }
+  .vrow { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); cursor: pointer; border-left: 3px solid transparent; }
+  .vrow:last-child { border-bottom: 0; }
+  .vrow:hover { background: var(--sunken); }
+  .vrow.on { background: var(--accent-bg); border-left-color: var(--accent); }
+  .vrow .num { font-weight: 650; font-variant-numeric: tabular-nums; }
+  .cnt { font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 600; }
+  .cnt.add { color: var(--ok); } .cnt.chgd { color: var(--accent); } .cnt.ret { color: var(--bad); }
+
   #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--surface); padding: 10px 16px;
            border-radius: 10px; box-shadow: var(--pop); z-index: 60; max-width: 90vw; }
 </style>
@@ -290,6 +309,26 @@ function hl(text, q) {
   const re = new RegExp("(" + [...new Set(terms)].map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "gi");
   return out.replace(re, "<mark>$1</mark>");
 }
+// Word-level difference between two wordings, as HTML.
+function diffWords(a, b) {
+  const cut = t => String(t || "").split(/(\s+|[.,;:!?()]+)/).filter(Boolean), A = cut(a), B = cut(b);
+  if (A.length * B.length > 400000) return `<del>${esc(a)}</del> <ins>${esc(b)}</ins>`;
+  const m = A.length, n = B.length, L = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) for (let j = n - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  let i = 0, j = 0, out = "";
+  const blank = t => /^\s+$/.test(t);
+  while (i < m && j < n) {
+    if (A[i] === B[j]) { out += esc(A[i]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) { out += blank(A[i]) ? esc(A[i]) : `<del>${esc(A[i])}</del>`; i++; }
+    else { out += blank(B[j]) ? esc(B[j]) : `<ins>${esc(B[j])}</ins>`; j++; }
+  }
+  for (; i < m; i++) out += blank(A[i]) ? esc(A[i]) : `<del>${esc(A[i])}</del>`;
+  for (; j < n; j++) out += blank(B[j]) ? esc(B[j]) : `<ins>${esc(B[j])}</ins>`;
+  return out;
+}
+// A list item as the console shows a value: its name, and its content when it has one.
+const itemValue = e => ({ value: e.item_name, detail: String(e.current_value).toLowerCase() === String(e.item_name).toLowerCase() ? "" : e.current_value });
+const isList = e => !e.parent_id && !!(S.config.properties.find(p => p.name === e.property) || {}).multi;
 const ICON = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   review: '<path d="M9 11.5 11.5 14 16 9"/><rect x="3.5" y="3.5" width="17" height="17" rx="4"/>',
@@ -298,6 +337,8 @@ const ICON = {
   agents: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 5a3.5 3.5 0 0 1 0 6.5M18 14.8c1.9.7 3.1 2.4 3.5 5.2"/>',
   config: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   activity: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  versions: '<path d="M12 3 3.5 7.5 12 12l8.5-4.5L12 3Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5M3.5 16.5 12 21l8.5-4.5"/>',
+  usage: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   down: '<path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/>',
   back: '<path d="M19 12H5m0 0 6-6m-6 6 6 6"/>',
 };
@@ -309,9 +350,11 @@ const setKey = k => { try { k ? sessionStorage.setItem(KEY, k) : sessionStorage.
 
 const S = { me: null, tab: "search", config: null, cat: null, inboxCount: 0,
             s: { q: "", collection: "", kind: "", scope: "", entity_type: "", property: "", status: "", origin: "", as: "", limit: 20 },
-            r: { type: "", q: "", src: "", cap: 100, sel: null, checked: new Set(), items: [], counts: {}, total: 0, mode: "" },
+            r: { type: "", q: "", src: "", wait: "", cap: 100, sel: null, checked: new Set(), items: [], counts: {}, total: 0, mode: "" },
             t: { agent: "", experience: false, pane: "write" },
             tr: { id: "", tab: "timeline", data: null },
+            v: { scope: "", sel: 0, mode: "this", scopes: [], hist: [], current: 0, diff: null },
+            u: { agent: "", outcome: "", data: null },
             brief: null };
 
 class Denied extends Error {}
@@ -369,7 +412,7 @@ async function refreshShared() {
   if (!S.t.agent && config.agents.length) S.t.agent = config.agents[0].name;
   renderNav();
 }
-const TABS = [["search", "Search"], ["review", "Review"], 
+const TABS = [["search", "Search"], ["review", "Drafts"], ["versions", "Versions"], ["usage", "Usage"],
               null, ["agents", "Agents"], ["config", "Configuration"], ["activity", "Activity"]];
 function renderNav() {
   const cols = S.cat ? S.cat.collections.filter(c => c.name !== "all") : [];
@@ -429,7 +472,7 @@ function viewSearch() {
   const s = S.s;
   $("#view").innerHTML = `
     <div class="row" style="margin-bottom:16px"><div class="grow"><h1>What do we know?</h1>
-      <p class="lede">Search everything agents may use. Only approved knowledge is listed; proposals wait in Review.</p></div>
+      <p class="lede">Search everything agents may use. Only approved knowledge is listed; what is not validated yet waits in Drafts.</p></div>
       <button class="btn primary" data-act="w-new">Add knowledge</button></div>
     <div class="hero">${icon("search")}
       <input id="s-q" type="search" placeholder="A product, a customer, a rule, a question…" value="${esc(s.q)}" autocomplete="off" aria-label="Search">
@@ -574,22 +617,31 @@ async function openPeek(id, tab) {
   d.innerHTML = `<div class="d-body empty">Loading…</div>`;
   await guard(async () => {
     S.peekData = await call(`v1/etch/${encodeURIComponent(id)}/trace`);
-    S.peek = S.peekData.belief; S.peekTab = tab || "overview";
+    S.peek = S.peekData.belief; S.peekTab = tab || "overview"; S.peekUsage = null;
+    S.peekItems = isList(S.peek) ? (await call(`v1/etch/${encodeURIComponent(id)}/items`)).items : null;
+    if (S.peekTab === "usage") S.peekUsage = await call("v1/usage", { query: { etch_id: id, limit: 50 } });
     renderPeek();
   });
 }
 function renderPeek() {
   const x = S.peekData, e = x.belief, c = x.counts, p = x.policy, tab = S.peekTab;
-  const rule = p.review === "required" ? "Every new value needs approval"
-    : (p.min_sources > 1 || p.min_signals > 1) ? `Used after ${p.min_sources} source(s) and ${p.min_signals} signal(s)` : "Used as soon as stated";
+  const rule = p.review === "required" ? "A person publishes every new value and every change"
+    : p.review === "changes" ? "New values are validated automatically; a change needs a person"
+    : (p.min_sources > 1 || p.min_signals > 1) ? `Validated automatically after ${p.min_sources} source(s) and ${p.min_signals} signal(s)` : "Validated automatically";
+  const items = S.peekItems && S.peekItems.length ? S.peekItems : null, item = !!e.parent_id, u = S.peekUsage;
+  const own = item ? [itemValue(e)] : activeValues(e);
   const quotes = x.signals.filter(s => s.content).slice(-3).reverse();
   const panes = {
     overview: () => `<div class="stack">
-      <div>${e.state === "deprecated" ? `<p class="muted">Nothing is in force: every value was retired or rejected.</p>` :
-        activeValues(e).map(v => `<div class="inforce">${valueHtml(v, "", false)}
+      <div>${items ? `<h3 style="margin-bottom:8px">${plural(items.filter(i => i.state !== "deprecated").length, "item")} published</h3>` + items.slice().sort((a, b) => (a.state === "deprecated") - (b.state === "deprecated")).map(it => `<div class="it ${it.state === "deprecated" ? "off" : ""}" data-act="peek" data-v="${esc(it.id)}" tabindex="0" role="button">
+            <div>${valueHtml(itemValue(it), "", true)}</div>
+            <div class="b-m"><div class="row">${it.drafts ? `<span class="tag warn">${plural(it.drafts, "draft")}</span>` : ""}${it.status === "contested" ? `<span class="tag warn">disputed</span>` : ""}<span class="tag ${it.state === "deprecated" ? "bad" : "ok"}">${it.state === "deprecated" ? "retired" : "published"}</span></div>
+              <div>v${it.version} · ${Math.round(it.confidence * 100)}% · ${ago(it.updated_at)}</div></div></div>`).join("")
+        : e.state === "deprecated" ? `<p class="muted">Nothing is published: ${item ? "this item was retired or discarded" : "every value was retired or discarded"}.</p>` :
+        own.map(v => `<div class="inforce">${valueHtml(v, "", false)}
           <div class="acts"><button class="btn sm" data-act="w-edit" data-v="${esc(v.value)}">Edit</button>
-            <button class="btn sm danger" data-act="retire" data-etch="${esc(e.id)}" data-v="${esc(v.value)}">Retire</button></div></div>`).join("")}
-        <button class="btn sm ghost" style="margin-top:8px" data-act="w-more">+ Add another value</button></div>
+            <button class="btn sm danger" data-act="retire" data-etch="${esc(item ? e.parent_id : e.id)}" data-v="${esc(v.value)}">Retire</button></div></div>`).join("")}
+        ${item ? "" : `<button class="btn sm ghost" style="margin-top:8px" data-act="w-more">+ Add ${isList(e) ? "an item" : "another value"}</button>`}</div>
       <div class="stats">
         <div class="stat"><b>${Math.round(e.confidence * 100)}%</b><span>confidence</span></div>
         <div class="stat"><b>${c.signals}</b><span>signals</span></div>
@@ -613,22 +665,34 @@ function renderPeek() {
           cl.review.decided_at ? `<br>${name === "Rejected" ? "Rejected" : "Approved"} by ${esc(cl.review.decided_by || "policy")}, ${when(cl.review.decided_at)}${cl.review.note ? ` · ${esc(cl.review.note)}` : ""}` : ""}</div></div>`; }).join("")
       || `<p class="muted">No statement is on record.</p>`,
     versions: () => `<div class="tl">${x.versions.slice().reverse().map(v => `<div class="ev version"><div class="ev-t">${when(v.created_at)} · ${Math.round(v.confidence * 100)}% confidence${v.status === "contested" ? " · disputed" : ""}</div>
-        <div class="ev-h">Version ${v.version}</div><div class="ev-x">${esc(v.current_value)}</div>
-        ${told(v) ? `<div class="ev-x small">${esc(told(v))}</div>` : ""}</div>`).join("")}</div>`,
+        <div class="ev-h">Version ${v.version}${v.version === e.version ? ` <span class="tag ok">current</span>` : ""}</div><div class="ev-x">${esc(v.current_value)}</div>
+        ${told(v) ? `<div class="ev-x small">${esc(told(v))}</div>` : ""}
+        ${v.version !== e.version && !isList(e) ? `<button class="btn sm" style="margin-top:8px" data-act="restore-belief" data-v="${v.version}">Restore this version</button>` : ""}</div>`).join("")}</div>
+      ${isList(e) ? `<p class="faint small" style="margin-top:4px">A list is restored item by item: open an item for its own versions, or restore the whole scope under Versions.</p>` : ""}`,
+    usage: () => !u ? `<p class="muted">Loading…</p>` : !u.total ? `<p class="muted">No run has reported using this ${isList(e) ? "list" : item ? "item" : "belief"}.</p>
+        <p class="faint small" style="margin-top:6px">Agents report what they worked from with <span class="mono">report_usage</span>; a brief read with a run id is recorded by itself.</p>`
+      : `<div class="stack"><div class="stats" style="grid-template-columns:repeat(${Math.min(4, 1 + Object.keys(u.summary.by_outcome).length)},1fr)">
+          <div class="stat"><b>${u.summary.runs}</b><span>runs used it</span></div>
+          ${Object.entries(u.summary.by_outcome).slice(0, 3).map(([k, n]) => `<div class="stat"><b>${n}</b><span>${esc(k)}</span></div>`).join("")}</div>
+        <div>${u.runs.map(r => { const mine = r.beliefs.filter(b => b.etch_id === e.id || b.etch_id.startsWith(e.id + "::"));
+          return `<div class="inforce" style="border-left-color:var(--line-2)"><div class="row"><b class="mono wrap grow">${esc(r.run_id)}</b>${outcomeTag(r.outcome)}</div>
+            <div class="faint small" style="margin-top:4px">${esc(r.agent)} · ${when(r.updated_at)} · ${mine.length ? "" : "as part of its list"}${mine.map(b => `${b.item ? esc(b.item) + " " : ""}v${b.version}${b.outdated ? ` <span class="tag warn" title="It has changed since this run">now v${b.current_version}</span>` : ""}`).join(", ")}</div>
+            ${r.note ? `<div class="muted small wrap" style="margin-top:4px">${esc(r.note)}</div>` : ""}</div>`; }).join("")}</div></div>`,
     sources: () => x.signals_omitted ? `<p class="muted">Source texts are hidden: anonymization is on.</p>` :
       `<div class="stack">${x.signals.slice().reverse().map(s => `<div><div class="row small muted"><b style="color:var(--ink)">${esc(s.source)}</b>
           ${s.source_record_id ? `<span>record ${esc(s.source_record_id)}</span>` : ""}<span>${when(s.received_at)}</span>
           ${s.capture ? `<span class="tag line">${esc(s.capture)}</span>` : ""}</div>
         <pre class="box" style="margin-top:6px">${esc(s.content || "")}</pre></div>`).join("") || `<p class="muted">No source text is kept.</p>`}</div>`,
   };
-  const names = [["overview", "Overview"], ["timeline", "Timeline"], ["statements", `Statements ${c.claims}`], ["versions", `Versions ${c.versions}`], ["sources", `Sources ${c.signals}`]];
+  const names = [["overview", items ? `Items ${items.length}` : "Overview"], ["timeline", "Timeline"], ["statements", `Statements ${c.claims}`], ["versions", `Versions ${c.versions}`], ["usage", "Usage"], ["sources", `Sources ${c.signals}`]];
   $("#drawer").innerHTML = `
     <div class="d-head">
       <div class="row"><span class="faint small">${esc(e.scope || "")}${e.entity_type ? " · " + esc(e.entity_type) : ""}</span>
         <button class="btn ghost sm right" data-act="close" aria-label="Close">Close <kbd>Esc</kbd></button></div>
       <h1 class="wrap" style="margin-top:4px">${esc(e.entity_name)}</h1>
-      <div class="row" style="margin-top:6px"><span class="muted" style="text-transform:capitalize">${esc(words(e.property))}</span>${kindTag(e.kind)}
-        <span class="tag ${e.state === "deprecated" ? "bad" : e.status === "contested" ? "warn" : "ok"}">${e.state === "deprecated" ? "no value in force" : e.status === "contested" ? "disputed" : "in force"}</span>
+      <div class="row" style="margin-top:6px">${item ? `<a data-act="peek" data-v="${esc(e.parent_id)}" style="text-transform:capitalize" title="Open the list">${esc(words(e.property))}</a><span class="faint">›</span><b class="wrap">${esc(e.item_name)}</b>`
+          : `<span class="muted" style="text-transform:capitalize">${esc(words(e.property))}</span>`}${kindTag(e.kind)}${isList(e) ? `<span class="tag line">list</span>` : ""}
+        <span class="tag ${e.state === "deprecated" ? "bad" : e.status === "contested" ? "warn" : "ok"}">${e.state === "deprecated" ? (item ? "retired" : "nothing published") : e.status === "contested" ? "disputed" : "published"}</span>
         <span class="faint small">v${e.version} · changed ${ago(e.updated_at)}</span></div>
     </div>
     <div class="tabs">${names.map(([id, n]) => `<button class="${tab === id ? "on" : ""}" data-act="tr-tab" data-v="${id}">${n}</button>`).join("")}</div>
@@ -658,21 +722,29 @@ async function report(id, format) {
 }
 
 // ── Review ───────────────────────────────────────────────────────────────
-const RTYPES = { candidate: "Proposed", contested: "Disputed", conflict: "Contradictions", stale: "Not confirmed lately" };
+const RTYPES = { candidate: "Drafts", contested: "Disputed", conflict: "Contradictions", stale: "Not confirmed lately" };
+// Why a draft is not published yet.
+const WAITS = { person: ["Needs your decision", "instruction"], disputed: ["Disputed change", "warn"],
+                reopened: ["Stated again after a discard", "warn"], evidence: ["Waits for more evidence", ""] };
+const waitOf = i => WAITS[i.waiting_for] || WAITS.person;
 async function viewReview() {
   const r = S.r, all = await call("v1/inbox", { query: { limit: 500 } });
   r.items = all.items; r.counts = all.counts; r.total = all.total; S.inboxCount = all.total; renderNav();
   r.checked = new Set([...r.checked].filter(id => r.items.some(i => i.id === id)));
   $("#view").innerHTML = `
-    <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Review</h1>
-      <p class="lede">What agents brought in and a person must decide: new values they propose, and knowledge that conflicts or went stale. Agents do not use a proposed value until it is approved; a rejected one stays out.</p></div>
-      <div class="faint small"><kbd>J</kbd> <kbd>K</kbd> move · <kbd>A</kbd> approve · <kbd>R</kbd> reject · <kbd>E</kbd> edit</div></div>
+    <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Drafts</h1>
+      <p class="lede">Knowledge that is not published yet. Agents work from what is published and never see a draft. Publish a draft, discard it, or edit it first; a discarded value stays out when it is stated again.</p></div>
+      <div class="faint small"><kbd>J</kbd> <kbd>K</kbd> move · <kbd>P</kbd> publish · <kbd>D</kbd> discard · <kbd>E</kbd> edit</div></div>
     <div class="row" style="margin-bottom:12px">
       <div class="seg"><button class="${r.type ? "" : "on"}" data-act="r-type" data-v="">All<span class="c">${all.total}</span></button>
         ${Object.entries(RTYPES).map(([t, n]) => `<button class="${r.type === t ? "on" : ""}" data-act="r-type" data-v="${t}"><span class="dot ${t}"></span>${n}<span class="c">${all.counts[t] || 0}</span></button>`).join("")}</div>
+      <span class="right"></span>
+      ${(() => { const waits = Object.keys(WAITS).filter(w => all.items.some(i => i.waiting_for === w));
+        return waits.length > 1 || r.wait ? `<select class="pill ${r.wait ? "set" : ""}" data-f="r-wait" aria-label="Why it waits"><option value="">Why it waits: any reason</option>
+          ${waits.map(w => `<option value="${w}" ${w === r.wait ? "selected" : ""}>${WAITS[w][0]}</option>`).join("")}</select>` : ""; })()}
       ${(() => { const srcs = [...new Set(all.items.flatMap(i => i.sources || []))].sort();
-        return srcs.length > 1 || r.src ? `<select class="pill right ${r.src ? "set" : ""}" data-f="r-src" aria-label="Proposed by"><option value="">Proposed by: anyone</option>
-          ${srcs.map(x => `<option value="${esc(x)}" ${x === r.src ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : `<span class="right"></span>`; })()}
+        return srcs.length > 1 || r.src ? `<select class="pill ${r.src ? "set" : ""}" data-f="r-src" aria-label="Stated by"><option value="">Stated by: anyone</option>
+          ${srcs.map(x => `<option value="${esc(x)}" ${x === r.src ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""; })()}
       <input id="r-q" type="search" placeholder="Filter the queue…" value="${esc(r.q)}" style="width:220px" aria-label="Filter the queue"></div>
     <div class="rv"><div><div class="card q" id="r-list"></div><div id="r-bulk"></div></div><div id="r-detail"></div></div>`;
   renderQueue();
@@ -680,7 +752,7 @@ async function viewReview() {
 // What the filters leave, kept together by subject, at most `cap` of them on screen.
 function queueItems() {
   const r = S.r, q = r.q.trim().toLowerCase();
-  const hit = r.items.filter(i => (!r.type || i.type === r.type) && (!r.src || (i.sources || []).includes(r.src)) &&
+  const hit = r.items.filter(i => (!r.type || i.type === r.type) && (!r.src || (i.sources || []).includes(r.src)) && (!r.wait || i.waiting_for === r.wait) &&
     (!q || [i.entity_name, i.property, i.value, i.detail, i.a && i.a.value, i.b && i.b.value].join(" ").toLowerCase().includes(q)));
   const first = new Map(); hit.forEach((i, n) => { const k = groupKey(i); if (!first.has(k)) first.set(k, n); });
   hit.sort((a, b) => first.get(groupKey(a)) - first.get(groupKey(b)));
@@ -697,7 +769,8 @@ function renderQueue() {
   const row = i => `<div class="qi ${i.id === r.sel ? "on" : ""}" data-act="r-sel" data-v="${esc(i.id)}">
       <div>${i.type === "candidate" ? `<input type="checkbox" data-check="${esc(i.id)}" ${r.checked.has(i.id) ? "checked" : ""} aria-label="Select">` : `<span class="dot ${i.type}" style="margin-top:7px"></span>`}</div>
       <div style="min-width:0"><div class="qi-h"><b>${esc(i.type === "conflict" ? `${i.a.value} ↔ ${i.b.value}` : i.value)}</b><span>${ago(i.created_at)}</span></div>
-        <div class="row small faint" style="margin-top:2px;gap:6px"><span style="text-transform:capitalize">${esc(words(i.property))}</span>·<span>${RTYPES[i.type]}</span>${
+        <div class="row small faint" style="margin-top:2px;gap:6px"><span style="text-transform:capitalize">${esc(words(i.property))}</span>·<span>${
+          i.type === "candidate" ? `${i.change ? "Change" : "New"} · ${waitOf(i)[0].toLowerCase()}` : RTYPES[i.type]}</span>${
           (i.sources || []).length ? `·<span>${i.sources.map(esc).join(", ")}</span>` : ""}</div></div></div>`;
   let n = 0;
   $("#r-list").innerHTML = [...groups.values()].map(g => {
@@ -706,47 +779,57 @@ function renderQueue() {
       return `<div class="qg">${cands.length ? `<input type="checkbox" data-group="${key}" ${cands.every(id => r.checked.has(id)) ? "checked" : ""} aria-label="Select all of ${esc(g[0].entity_name)}">` : `<span></span>`}
         <b class="wrap">${esc(g[0].entity_name)}</b>${g[0].entity_type ? `<span class="tag line">${esc(g[0].entity_type)}</span>` : ""}<span class="faint small right">${plural(g.length, "item")}</span></div>` + g.map(row).join(""); }).join("")
     + (r.matched > items.length ? `<div style="padding:12px;text-align:center"><button class="btn sm" data-act="r-more">Show ${Math.min(100, r.matched - items.length)} more of ${r.matched - items.length}</button></div>` : "")
-    || `<div class="empty"><b>Nothing waits for you</b>${r.q || r.type || r.src ? "No item matches this filter." : "New proposals and conflicts appear here."}</div>`;
+    || `<div class="empty"><b>Nothing waits for you</b>${r.q || r.type || r.src || r.wait ? "No item matches this filter." : "Drafts and conflicts appear here."}</div>`;
   const count = r.checked.size, cands = items.filter(i => i.type === "candidate");
   $("#r-bulk").innerHTML = count ? `<div class="bulk"><b>${count} selected</b><span class="grow"></span>
-    <button class="btn sm" data-act="r-bulk" data-v="approve">Approve</button><button class="btn sm" data-act="r-bulk" data-v="reject">Reject</button>
+    <button class="btn sm" data-act="r-bulk" data-v="approve">Publish</button><button class="btn sm" data-act="r-bulk" data-v="reject">Discard</button>
     <button class="btn sm" data-act="r-uncheck">Clear</button></div>`
-    : cands.length > 1 ? `<div class="faint small" style="margin:8px 2px">${plural(r.matched, "item")} · <a data-act="r-all">Select all ${cands.length} proposed</a></div>` : "";
+    : cands.length > 1 ? `<div class="faint small" style="margin:8px 2px">${plural(r.matched, "item")} · <a data-act="r-all">Select all ${cands.length} drafts</a></div>` : "";
   renderDetail();
   const on = $(".qi.on"); if (on) on.scrollIntoView({ block: "nearest" });
 }
 function renderDetail() {
   const r = S.r, i = r.items.find(x => x.id === r.sel), box = $("#r-detail");
   if (!i) { box.innerHTML = ""; return; }
-  const etch = i.type === "candidate" ? `${i.entity_id}::${i.property}` : (i.etch_id || i.id);
+  const etch = i.type === "candidate" ? (i.change && i.item_id) || `${i.entity_id}::${i.property}` : (i.etch_id || i.id);
   const hasTrace = i.type !== "candidate" || i.current;
   const head = `<div class="pad" style="border-bottom:1px solid var(--line)">
-    <div class="row"><span class="tag ${i.type === "candidate" ? "instruction" : i.type === "stale" ? "" : "warn"}">${RTYPES[i.type]}</span>${kindTag(i.kind)}
+    <div class="row">${i.type === "candidate" ? `<span class="tag ${waitOf(i)[1]}">${waitOf(i)[0]}</span><span class="tag line">${i.change ? "Change to what is published" : "New"}</span>`
+        : `<span class="tag ${i.type === "stale" ? "" : "warn"}">${RTYPES[i.type]}</span>`}${kindTag(i.kind)}
       <span class="faint small right">${esc(i.scope || "")}${i.entity_type ? " · " + esc(i.entity_type) : ""}</span></div>
-    <h1 class="wrap" style="margin-top:8px;font-size:19px">${esc(i.entity_name)} <span class="muted" style="font-weight:500">· ${esc(words(i.property))}</span></h1>
+    <h1 class="wrap" style="margin-top:8px;font-size:19px">${esc(i.entity_name)} <span class="muted" style="font-weight:500">· ${esc(words(i.property))}${
+      i.type === "candidate" && (S.config.properties.find(p => p.name === i.property) || {}).multi ? ` › ${esc(i.value)}` : ""}</span></h1>
     <p class="muted" style="margin-top:4px">${esc(i.reason)}</p></div>`;
   const traceBtn = hasTrace ? `<button class="btn ghost right" data-act="trace" data-v="${esc(etch)}">${icon("trace")}History</button>` : "";
   let body = "", bar = "";
   if (i.type === "candidate") {
-    const cur = i.current ? (i.current.details && i.current.details.length ? i.current.details.map(d => ({ value: d.value, detail: d.detail })) : [{ value: i.current.value, detail: "" }]) : [];
-    body = r.mode === "edit" ? `<div class="pad"><h3>Edit, then approve</h3>
+    const cur = !i.current ? [] : i.current.is_item ? [{ value: i.current.value, detail: i.current.text }]
+      : (i.current.details && i.current.details.length ? i.current.details.map(d => ({ value: d.value, detail: d.detail })) : [{ value: i.current.value, detail: "" }]);
+    // A change is shown word by word against what it would replace.
+    const was = i.change && cur.length === 1 ? (cur[0].detail || cur[0].value) : "", now = i.detail || i.value;
+    const listed = !!(S.config.properties.find(p => p.name === i.property) || {}).multi;
+    body = r.mode === "edit" ? `<div class="pad"><h3>Edit, then publish</h3>
         <label for="e-label">Short name</label><input id="e-label" type="text" value="${esc(i.value)}">
         <label for="e-text">Wording</label><textarea id="e-text">${esc(i.detail || i.value)}</textarea>
-        <p class="faint small" style="margin-top:8px">Your wording goes in force under your name; the agent's proposal is set aside.</p></div>`
+        <p class="faint small" style="margin-top:8px">Your wording is published under your name; the draft is set aside.</p></div>`
       : `<div class="pad stack"><div class="vs">
-          <div class="side-card new"><h3>Proposed${i.polarity === "asserted" ? "" : ` · ${esc(i.polarity)}`}</h3>${valueHtml({ value: i.value, detail: i.detail }, "", false)}</div>
-          <div class="side-card"><h3>In force now${i.current ? ` · v${i.current.version}` : ""}</h3>
+          <div class="side-card new"><h3>Draft${i.polarity === "asserted" ? "" : ` · ${esc(i.polarity)}`}</h3>${valueHtml({ value: i.value, detail: i.detail }, "", false)}</div>
+          <div class="side-card"><h3>${i.change ? "Published now" : listed && cur.length ? "In the list now" : "Published now"}${i.current ? ` · v${i.current.version}` : ""}</h3>
             ${cur.length ? cur.slice(0, 6).map(v => valueHtml(v, "", true)).join("") + (cur.length > 6 ? `<div class="faint small" style="margin-top:6px">+ ${cur.length - 6} more</div>` : "")
-              : `<p class="muted">Nothing yet. Approving makes this the first value.</p>`}</div></div>
+              : `<p class="muted">Nothing yet. Publishing makes this the first ${listed ? "item" : "value"}.</p>`}</div></div>
+        ${was && was !== now ? `<div><h3>What changes</h3><p class="difftext" style="margin-top:6px">${diffWords(was, now)}</p>
+          <p class="faint small" style="margin-top:6px">${i.polarity === "asserted" ? `Publishing replaces what is published${listed ? " for this item; the other items of the list stay" : ""}.` : "Publishing takes the published value out of force."}</p></div>`
+          : !i.change && listed && cur.length ? `<p class="faint small">Publishing adds an item to the list; the other items stay as they are.</p>` : ""}
+        ${i.waiting_for === "evidence" ? `<p class="faint small">It is published by itself once enough sources state it. You can publish it now.</p>` : ""}
         <div><h3>Where it comes from</h3>
           <p class="small muted" style="margin-top:6px">${i.sources.map(s => `<span class="tag line">${esc(s)}</span>`).join(" ")} ${plural(i.signals, "signal")}</p>
           ${i.quote && i.quote.excerpt ? `<blockquote style="margin-top:10px">${esc(i.quote.excerpt)}<div class="faint small" style="margin-top:4px;white-space:normal">${esc(i.quote.source)} · ${when(i.quote.occurred_at)}</div></blockquote>` : ""}</div>
-        ${r.mode === "reject" ? `<div><label for="r-note" style="margin-top:0">Why reject? <small>optional, no personal data</small></label><input id="r-note" type="text" placeholder="e.g. outdated, wrong product"></div>` : ""}</div>`;
-    bar = r.mode === "edit" ? `<button class="btn primary" data-act="r-save-edit">Save and approve</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
-      : r.mode === "reject" ? `<button class="btn danger" data-act="r-do" data-v="reject">Confirm reject</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
-      : `<button class="btn primary" data-act="r-do" data-v="approve">Approve <kbd>A</kbd></button>
-         <button class="btn danger" data-act="r-mode" data-v="reject">Reject <kbd>R</kbd></button>
-         <button class="btn" data-act="r-mode" data-v="edit">Edit and approve <kbd>E</kbd></button>${traceBtn}`;
+        ${r.mode === "reject" ? `<div><label for="r-note" style="margin-top:0">Why discard? <small>optional, no personal data; shown if it is stated again</small></label><input id="r-note" type="text" placeholder="e.g. outdated, wrong product"></div>` : ""}</div>`;
+    bar = r.mode === "edit" ? `<button class="btn primary" data-act="r-save-edit">Save and publish</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
+      : r.mode === "reject" ? `<button class="btn danger" data-act="r-do" data-v="reject">Confirm discard</button><button class="btn" data-act="r-mode" data-v="">Cancel</button>`
+      : `<button class="btn primary" data-act="r-do" data-v="approve">Publish <kbd>P</kbd></button>
+         <button class="btn danger" data-act="r-mode" data-v="reject">Discard <kbd>D</kbd></button>
+         <button class="btn" data-act="r-mode" data-v="edit">Edit and publish <kbd>E</kbd></button>${traceBtn}`;
   } else if (i.type === "conflict") {
     body = `<div class="pad"><div class="vs">${[[i.a, i.b], [i.b, i.a]].map(([x, other]) => `<div class="side-card"><h3>Value</h3>${valueHtml({ value: x.value, detail: x.text }, "", false)}
       <button class="btn sm" style="margin-top:10px" data-act="keep" data-etch="${esc(etch)}" data-drop="${esc(other.value)}">Keep this, retire the other</button></div>`).join("")}</div>
@@ -771,11 +854,12 @@ function renderDetail() {
 async function decide(ids, decision, note) {
   let done = 0;
   for (const id of ids) {
-    if (ids.length > 5) toast(`${decision === "approve" ? "Approving" : "Rejecting"} ${done + 1} of ${ids.length}…`);
+    if (ids.length > 5) toast(`${decision === "approve" ? "Publishing" : "Discarding"} ${done + 1} of ${ids.length}…`);
     await call(`v1/review/${encodeURIComponent(id)}`, { method: "POST", body: { decision, note: note || null } }); done++;
   }
   S.r.mode = ""; S.r.checked = new Set();
-  toast(decision === "approve" ? `${plural(done, "value")} approved. In force now.` : `${plural(done, "value")} rejected.`);
+  toast(decision === "approve" ? `${plural(done, "draft")} published.` : `${plural(done, "draft")} discarded.`);
+  await refreshShared();
   await reloadReview();
 }
 async function reloadReview() {
@@ -791,7 +875,7 @@ async function saveEdit() {
   await call(`v1/review/${encodeURIComponent(i.id)}`, { method: "POST", body: { decision: "reject", note: "replaced by an edited wording" } });
   await call("v1/train", { method: "POST", body: { scope: i.scope, subject: i.entity_name, property: i.property, value: label || null, text,
     subject_type: i.entity_type || (spec && spec.entity_types[0]) || "topic" } });
-  S.r.mode = ""; toast("Saved under your name. In force now."); await reloadReview();
+  S.r.mode = ""; toast("Saved under your name and published."); await reloadReview();
 }
 
 // ── Add or edit knowledge ────────────────────────────────────────────────
@@ -858,7 +942,7 @@ async function saveWrite() {
   // An edit replaces: the earlier value leaves force unless it kept its name.
   const kept = p.old && out.etch_id === p.oldEtch && (body.value || "").toLowerCase() === p.old.toLowerCase();
   if (p.old && !kept) await call("v1/retire", { method: "POST", body: { etch_id: p.oldEtch, value: p.old, note: "edited" } });
-  closeDrawer(); toast(out.held ? "Saved. It waits in Review." : "Saved. In force now.");
+  closeDrawer(); toast(out.held ? "Saved. It waits in Drafts." : "Saved and published.");
   await refreshShared(); await VIEWS[S.tab]();
 }
 async function openBrief(agent) {
@@ -920,32 +1004,150 @@ async function viewConfig() {
       <div><h3>Loaded</h3><div style="margin-top:4px">${when(c.loaded_at)}</div>${c.repo && c.repo.synced_at ? `<div class="muted small">pulled ${when(c.repo.synced_at)}, every ${c.repo.every_seconds}s</div>` : ""}</div>
       <button class="btn" data-act="reload">Reload now</button></div>
     <h2>Properties</h2>
-    <div class="card scroll"><table><tr><th>Property</th><th>Kind</th><th>New values</th><th>Domain</th><th>Description</th></tr>
+    <div class="card scroll"><table><tr><th>Property</th><th>Kind</th><th>Shape</th><th>Validation</th><th>Domain</th><th>Description</th></tr>
       ${c.properties.map(p => `<tr><td class="mono">${esc(p.name)}</td><td>${kindTag(p.kind)}</td>
-        <td>${p.review === "required" ? `<span class="tag warn">need approval</span>`
-          : (p.auto_min_sources > 1 || p.auto_min_signals > 1) ? `<span class="tag line">after ${[p.auto_min_sources > 1 ? p.auto_min_sources + " sources" : "", p.auto_min_signals > 1 ? p.auto_min_signals + " signals" : ""].filter(Boolean).join(" and ")}</span>` : `<span class="tag ok">used at once</span>`}</td>
+        <td>${p.multi ? "list" : "single"}</td>
+        <td>${p.review === "required" ? `<span class="tag warn">a person publishes</span>`
+          : p.review === "changes" ? `<span class="tag instruction">changes need a person</span>`
+          : (p.auto_min_sources > 1 || p.auto_min_signals > 1) ? `<span class="tag line">after ${[p.auto_min_sources > 1 ? p.auto_min_sources + " sources" : "", p.auto_min_signals > 1 ? p.auto_min_signals + " signals" : ""].filter(Boolean).join(" and ")}</span>` : `<span class="tag ok">automatic</span>`}</td>
         <td>${esc(p.domain)}</td><td class="muted wrap">${esc(p.description)}</td></tr>`).join("")
-        || `<tr><td colspan="5" class="empty">No property is declared; everything is an open-vocabulary fact.</td></tr>`}</table></div>
+        || `<tr><td colspan="6" class="empty">No property is declared; everything is an open-vocabulary fact.</td></tr>`}</table></div>
+    <h2>Validation by scope</h2>
+    <p class="muted small" style="margin-top:4px">From <span class="mono">review.yaml</span>. The most specific setting applies: a property within a scope, a kind within a scope, the property above, the default for the kind.</p>
+    <div class="card scroll"><table><tr><th>Scope</th><th>Fact</th><th>Instruction</th><th>Experience</th><th>Properties</th><th>Discard reopens after</th></tr>
+      ${(() => { const R = c.review || { defaults: {}, scopes: [] }, mode = m => m ? `<span class="tag ${m === "required" ? "warn" : m === "changes" ? "instruction" : "ok"}">${m === "required" ? "a person publishes" : m === "changes" ? "changes need a person" : "automatic"}</span>` : `<span class="faint">default</span>`;
+        const again = n => n === 0 ? "never" : n ? plural(n, "new statement") : `<span class="faint">default</span>`;
+        return `<tr><td><b>Default</b></td><td>${mode(R.defaults.fact)}</td><td>${mode(R.defaults.instruction)}</td><td>${mode(R.defaults.experience)}</td><td></td><td>${R.reopen_after_signals === 0 ? "never" : plural(R.reopen_after_signals || 3, "new statement")}</td></tr>`
+          + R.scopes.map(s => `<tr><td class="mono">${esc(s.scope)}</td>${["fact", "instruction", "experience"].map(k => `<td>${mode(s[k] || s["*"])}</td>`).join("")}
+            <td>${Object.entries(s.properties || {}).map(([p, m]) => `<div class="small"><span class="mono">${esc(p)}</span> ${mode(m)}</div>`).join("")}</td><td>${again(s.reopen_after_signals)}</td></tr>`).join(""); })()}</table></div>
     <h2>Sources</h2>
     <div class="card scroll"><table><tr><th>Source</th><th>Trust</th><th>May approve</th></tr>
       ${c.sources.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.trust ?? ""}</td><td>${s.approves ? "yes" : ""}</td></tr>`).join("")}
       <tr><td class="mono">maintainer:*</td><td></td><td>yes <span class="muted small">(what people write in this console)</span></td></tr></table></div></div>`;
 }
-const ACT = { train: "wrote", "train.text": "pasted text", "review.approve": "approved", "review.reject": "rejected", retire: "retired",
+// ── Versions: what was published together, compare, restore ──────────────
+const VACT = { consolidation: "validated automatically", approve: "draft published", reject: "draft discarded", retire: "retired",
+               train: "written", restore: "restored" };
+const who = v => v.by === "auto" ? "automatic" : v.by;
+const counts = v => [v.added ? `<span class="cnt add" title="added">+${v.added}</span>` : "", v.changed ? `<span class="cnt chgd" title="changed">~${v.changed}</span>` : "",
+                     v.retired ? `<span class="cnt ret" title="retired">−${v.retired}</span>` : ""].filter(Boolean).join(" ");
+async function viewVersions() {
+  const v = S.v;
+  v.scopes = (await call("v1/versions")).scopes.filter(s => s.scope);
+  if (!v.scopes.some(s => s.scope === v.scope)) { v.scope = v.scopes.length ? v.scopes[0].scope : ""; v.sel = 0; }
+  if (!v.scope) {
+    $("#view").innerHTML = `<div class="stack"><div><h1>Versions</h1><p class="lede">Each time the published knowledge of a scope changes, the scope gets its next version.</p></div>
+      <div class="card empty"><b>No version yet</b>The first one appears when something is published.</div></div>`;
+    return;
+  }
+  const h = await call("v1/versions", { query: { scope: v.scope, limit: 300 } });
+  v.hist = h.versions; v.current = h.version;
+  if (!v.hist.some(x => x.version === v.sel)) v.sel = v.current;
+  $("#view").innerHTML = `
+    <div class="row" style="margin-bottom:14px"><div class="grow"><h1>Versions</h1>
+      <p class="lede">Each time the published knowledge of a scope changes, the scope gets its next version. What changes in one step is one version: a worker run, a published draft, something a person wrote. Agents always read the current one.</p></div></div>
+    <div class="row" style="margin-bottom:12px">
+      <select class="pill set" data-f="v-scope" aria-label="Scope">${v.scopes.map(s => `<option value="${esc(s.scope)}" ${s.scope === v.scope ? "selected" : ""}>${esc(s.scope)} · version ${s.version}</option>`).join("")}</select>
+      <span class="faint small">${plural(v.hist.length, "version")}${v.hist.length < v.current ? ` shown of ${v.current}` : ""}</span></div>
+    <div class="rv"><div class="card q" id="v-list"></div><div id="v-detail"></div></div>`;
+  await renderVersion();
+}
+async function renderVersion() {
+  const v = S.v, cur = v.hist.find(x => x.version === v.sel);
+  $("#v-list").innerHTML = v.hist.map(x => `<div class="vrow ${x.version === v.sel ? "on" : ""}" data-act="v-sel" data-v="${x.version}" tabindex="0" role="button">
+      <div class="num">v${x.version}</div>
+      <div style="min-width:0"><div class="qi-h"><b>${esc(who(x))}</b><span>${ago(x.at)}</span></div>
+        <div class="row small faint" style="margin-top:2px;gap:8px"><span>${esc(VACT[x.action] || x.action)}</span>${counts(x)}${x.version === v.current ? `<span class="tag ok">current</span>` : ""}</div>
+        ${x.note ? `<div class="qi-v" style="margin-top:2px">${esc(x.note)}</div>` : ""}</div></div>`).join("");
+  if (!cur) { $("#v-detail").innerHTML = ""; return; }
+  const latest = v.sel === v.current;
+  if (latest) v.mode = "this";
+  const [from, to] = v.mode === "since" ? [v.sel, v.current] : [v.sel - 1, v.sel];
+  const d = v.diff = await call("v1/versions/diff", { query: { scope: v.scope, from, to } });
+  if (S.v.sel !== cur.version) return;                    // another version was chosen meanwhile
+  const side = (x, cls, title) => x ? `<div class="side-card ${cls}"><h3>${title} · v${x.version}${x.in_force ? "" : " · retired"}</h3>${valueHtml({ value: x.value, detail: x.text }, "", false)}</div>`
+                                    : `<div class="side-card"><h3>${title}</h3><p class="muted">Not published.</p></div>`;
+  const TAGS = { added: ["Added", "ok"], changed: ["Changed", "instruction"], retired: ["Retired", "bad"] };
+  $("#v-detail").innerHTML = `<div class="card">
+    <div class="pad" style="border-bottom:1px solid var(--line)">
+      <div class="row"><h1 style="font-size:19px">${esc(v.scope)} · version ${cur.version}</h1>${latest ? `<span class="tag ok">current</span>` : ""}
+        ${latest ? "" : `<div class="seg right"><button class="${v.mode === "this" ? "on" : ""}" data-act="v-mode" data-v="this">What it changed</button>
+          <button class="${v.mode === "since" ? "on" : ""}" data-act="v-mode" data-v="since">Changed since</button></div>`}</div>
+      <p class="muted" style="margin-top:4px">${esc(VACT[cur.action] || cur.action)}${cur.by === "auto" ? "" : ` by ${esc(cur.by)}`} · ${when(cur.at)}</p>
+      ${cur.note ? `<p class="wrap" style="margin-top:6px">${esc(cur.note)}</p>` : ""}</div>
+    <div class="pad" style="border-bottom:1px solid var(--line);padding-top:10px;padding-bottom:10px"><span class="muted small">${
+      v.mode === "since" ? `What differs between version ${from} and the current version ${to}. Restoring version ${from} undoes exactly this.` : `Compared with version ${from}.`}
+      ${d.count ? plural(d.count, "belief") + " differ" + (d.count === 1 ? "s" : "") + "." : ""}</span></div>
+    ${d.changes.map(c => { const [name, cls] = TAGS[c.change]; const a = c.before, b = c.after;
+      const ta = a ? (a.text || a.value) : "", tb = b ? (b.text || b.value) : "";
+      return `<div class="chg"><div class="row"><b class="wrap">${esc(c.subject)}</b><span class="muted" style="text-transform:capitalize">${esc(words(c.property))}</span>${
+          c.item ? `<span class="faint">›</span><span class="wrap">${esc(c.item)}</span>` : ""}<span class="tag ${cls}">${name}</span>${kindTag(c.kind)}
+          <a class="right small" data-act="peek" data-v="${esc(c.etch_id)}">Open</a></div>
+        ${c.change === "changed" ? `<div class="vs">${side(a, "", "Before")}${side(b, "new", "After")}</div>
+            ${ta !== tb ? `<p class="difftext small" style="margin-top:10px">${diffWords(ta, tb)}</p>` : ""}`
+          : c.change === "added" ? `<div class="vs">${side(b, "new", "Published")}</div>`
+          : `<div class="vs">${side(a, "", "Was published")}</div>`}</div>`; }).join("")
+      || `<div class="empty">${v.mode === "since" ? "Nothing differs: the scope says today what it said at this version." : "The published content did not change in this version."}</div>`}
+    ${latest ? "" : v.restoring ? `<div class="actbar"><input id="v-note" type="text" class="grow" style="min-width:220px" placeholder="Why restore? (optional, no personal data)" aria-label="Why restore">
+        <button class="btn primary" data-act="v-restore">Restore to version ${cur.version}</button><button class="btn" data-act="v-restoring" data-v="">Cancel</button></div>`
+      : `<div class="actbar"><button class="btn" data-act="v-restoring" data-v="1">Restore the scope to version ${cur.version}…</button>
+      <span class="faint small">Publishes again what version ${cur.version} said, as version ${v.current + 1}. Nothing is lost.</span></div>`}</div>`;
+  if (v.restoring && !latest) $("#v-note").focus();
+}
+async function restoreScope() {
+  const v = S.v, note = $("#v-note") ? $("#v-note").value.trim() : "";
+  const d = await call("v1/versions/diff", { query: { scope: v.scope, from: v.sel } });
+  v.restoring = false;
+  if (!d.count) { toast("Nothing to restore: the scope says today what it said then."); return renderVersion(); }
+  const out = await call("v1/versions/restore", { method: "POST", body: { scope: v.scope, version: v.sel, note: note || null } });
+  toast(out.failed.length ? `Restored ${out.beliefs}; ${out.failed.length} could not be restored.` : `Restored. ${v.scope} is now at version ${out.version}.`);
+  v.sel = 0; await refreshShared(); await viewVersions();
+}
+
+// ── Usage: which run worked from which knowledge ─────────────────────────
+const outcomeTag = o => o ? `<span class="tag ${/^(success|ok|won|done|passed)/.test(o) ? "ok" : /^(fail|error|lost|bounce|reject)/.test(o) ? "bad" : "line"}">${esc(o)}</span>` : `<span class="tag line">not reported</span>`;
+async function viewUsage() {
+  const u = S.u, d = u.data = await call("v1/usage", { query: { agent: u.agent, outcome: u.outcome, limit: 200 } });
+  const all = u.agent || u.outcome ? (await call("v1/usage", { query: { limit: 500 } })).runs : d.runs;
+  const agents = [...new Set(all.map(r => r.agent).filter(Boolean))].sort(), outcomes = [...new Set(all.map(r => r.outcome).filter(Boolean))].sort();
+  const by = {}; d.runs.forEach(r => { const k = r.outcome || "not reported"; by[k] = (by[k] || 0) + 1; });
+  const outdated = d.runs.filter(r => r.beliefs.some(b => b.outdated)).length;
+  $("#view").innerHTML = `<div class="stack">
+    <div><h1>Usage</h1><p class="lede">Which run worked from which knowledge, and how it ended. A run reports the beliefs it relied on; the version of each scope at that moment is recorded with it. Ids and versions only: the run's own data stays with the agent.</p></div>
+    ${all.length ? `<div class="row">
+      <select class="pill ${u.agent ? "set" : ""}" data-f="u-agent" aria-label="Agent"><option value="">Agent: any</option>${agents.map(a => `<option value="${esc(a)}" ${a === u.agent ? "selected" : ""}>${esc(a)}</option>`).join("")}</select>
+      <select class="pill ${u.outcome ? "set" : ""}" data-f="u-outcome" aria-label="Outcome"><option value="">Outcome: any</option>${outcomes.map(o => `<option value="${esc(o)}" ${o === u.outcome ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>
+      <span class="faint small right">${plural(d.total, "run")}${d.total > d.runs.length ? `, newest ${d.runs.length} shown` : ""}</span></div>
+    <div class="stats" style="grid-template-columns:repeat(${Math.min(5, 2 + Object.keys(by).length)},minmax(0,1fr))">
+      <div class="stat"><b>${d.total}</b><span>runs</span></div>
+      ${Object.entries(by).slice(0, 3).map(([k, n]) => `<div class="stat"><b>${n}</b><span>${esc(k)}</span></div>`).join("")}
+      <div class="stat" title="Runs that used a belief which has changed since"><b>${outdated}</b><span>used knowledge that changed since</span></div></div>` : ""}
+    <div class="card scroll"><table><tr><th>When</th><th>Agent</th><th>Run</th><th>Outcome</th><th>Knowledge version</th><th>Beliefs used</th></tr>
+      ${d.runs.map(r => `<tr><td class="small" style="white-space:nowrap">${when(r.updated_at)}</td><td>${esc(r.agent)}</td>
+        <td style="min-width:130px"><span class="mono wrap">${esc(r.run_id)}</span>${r.note ? `<div class="muted small wrap">${esc(r.note)}</div>` : ""}</td>
+        <td>${outcomeTag(r.outcome)}</td>
+        <td class="mono small">${Object.entries(r.scope_versions).map(([s, n]) => `${esc(s || "-")}@${n}`).join("<br>") || `<span class="faint">none</span>`}</td>
+        <td>${r.beliefs.slice(0, 8).map(b => `<div class="small"><a data-act="peek" data-v="${esc(b.etch_id)}">${b.subject ? `${esc(b.subject)} · ${esc(words(b.property))}${b.item ? " › " + esc(b.item) : ""}` : esc(b.etch_id)}</a>
+            <span class="faint">v${b.version}</span>${b.outdated ? ` <span class="tag warn" title="It has changed since this run">now v${b.current_version}</span>` : ""}${b.subject ? "" : ` <span class="faint">erased</span>`}</div>`).join("")
+          || `<span class="faint small">none reported</span>`}${r.beliefs.length > 8 ? `<div class="faint small">+ ${r.beliefs.length - 8} more</div>` : ""}</td></tr>`).join("")
+        || `<tr><td colspan="6" class="empty"><b>${all.length ? "No run matches" : "No run has reported yet"}</b>${all.length ? "" : `Agents report with the <span class="mono">report_usage</span> tool or <span class="mono">POST /v1/usage</span>. A brief read with a <span class="mono">run_id</span> is recorded by itself.`}</td></tr>`}</table></div></div>`;
+}
+
+const ACT = { train: "wrote", "train.text": "pasted text", "review.approve": "published a draft", "review.reject": "discarded a draft", retire: "retired", restore: "restored",
               confirm: "confirmed", report: "downloaded a report", "config.loaded": "configuration loaded", "config.refused": "configuration refused" };
 async function viewActivity() {
   const a = await call("v1/activity", { query: { limit: 400 } });
   $("#view").innerHTML = `<div class="stack">
-    <div><h1>Activity</h1><p class="lede">Who wrote, approved, rejected or retired what, which reports were downloaded, and which configuration loaded.</p></div>
+    <div><h1>Activity</h1><p class="lede">Who wrote, published, discarded, retired or restored what, which reports were downloaded, and which configuration loaded.</p></div>
     <div class="card scroll"><table><tr><th>When</th><th>Who</th><th>What</th><th>On</th></tr>
       ${a.activity.map(x => { const etch = x.target.includes("::"); return `<tr><td class="small" style="white-space:nowrap">${when(x.at)}</td><td>${esc(x.actor)}</td>
-        <td><span class="tag ${/refused|reject|retire/.test(x.action) ? "bad" : /approve|train|confirm/.test(x.action) ? "ok" : ""}">${esc(ACT[x.action] || x.action)}</span></td>
+        <td><span class="tag ${/refused|reject|retire/.test(x.action) ? "bad" : /approve|train|confirm|restore/.test(x.action) ? "ok" : ""}">${esc(ACT[x.action] || x.action)}</span></td>
         <td class="mono wrap">${etch ? `<a data-act="trace" data-v="${esc(x.target)}">${esc(x.target)}</a>` : esc(x.target)}${
           x.detail && x.detail.problems ? `<div class="small" style="color:var(--bad)">${x.detail.problems.map(esc).join("<br>")}</div>` : ""}</td></tr>`; }).join("")
         || `<tr><td colspan="4" class="empty">Nothing yet.</td></tr>`}</table></div></div>`;
 }
 
-const VIEWS = { search: viewSearch, review: viewReview,
+const VIEWS = { search: viewSearch, review: viewReview, versions: viewVersions, usage: viewUsage,
                 agents: viewAgents, config: viewConfig, activity: viewActivity };
 
 // ── events ───────────────────────────────────────────────────────────────
@@ -960,7 +1162,18 @@ const ACTIONS = {
   close: closeDrawer,
   peek: el => openPeek(el.dataset.v),
   trace: el => openPeek(el.dataset.v, "timeline"),
-  "tr-tab": el => { S.peekTab = el.dataset.v; renderPeek(); },
+  "tr-tab": el => guard(async () => { S.peekTab = el.dataset.v; renderPeek();
+    if (S.peekTab === "usage" && !S.peekUsage) { S.peekUsage = await call("v1/usage", { query: { etch_id: S.peek.id, limit: 50 } }); renderPeek(); } }),
+  "restore-belief": el => guard(async () => {
+    const e = S.peek, n = Number(el.dataset.v);
+    if (!window.confirm(`Publish again what version ${n} said? It becomes version ${e.version + 1}; nothing is lost from the history.`)) return;
+    await call(`v1/etch/${encodeURIComponent(e.id)}/restore`, { method: "POST", body: { version: n } });
+    toast(`Version ${n} is published again.`); await refreshShared(); await VIEWS[S.tab](); await openPeek(e.id, "versions");
+  }),
+  "v-sel": el => { S.v.sel = Number(el.dataset.v); S.v.restoring = false; guard(renderVersion); },
+  "v-mode": el => { S.v.mode = el.dataset.v; S.v.restoring = false; guard(renderVersion); },
+  "v-restoring": el => { S.v.restoring = !!el.dataset.v; if (S.v.restoring) S.v.mode = "since"; guard(renderVersion); },
+  "v-restore": () => guard(restoreScope),
   report: el => guard(async () => { const m = el.closest("details"); if (m) m.open = false; await report(el.dataset.v, el.dataset.format); }),
   copy: el => navigator.clipboard.writeText(el.dataset.v === "brief" ? (S.brief.text || "") : el.dataset.v).then(() => toast("Copied."), () => toast("Copy is not available here.")),
   "s-kind": el => { S.s.kind = el.dataset.v; guard(runSearch); },
@@ -974,8 +1187,8 @@ const ACTIONS = {
   cols: openCollections,
   "w-new": () => openWrite({ scope: S.s.scope }),
   "w-pane": el => { S.w.pane = el.dataset.v; renderWrite(); },
-  "w-edit": el => { const e = S.peek, v = activeValues(e).find(x => x.value === el.dataset.v) || { value: el.dataset.v, detail: "" };
-    openWrite({ subject: e.entity_name, type: e.entity_type || "topic", property: e.property, scope: e.scope, label: v.value, text: v.detail || v.value, old: v.value, oldEtch: e.id }); },
+  "w-edit": el => { const e = S.peek, v = (e.parent_id ? [itemValue(e)] : activeValues(e)).find(x => x.value === el.dataset.v) || { value: el.dataset.v, detail: "" };
+    openWrite({ subject: e.entity_name, type: e.entity_type || "topic", property: e.property, scope: e.scope, label: v.value, text: v.detail || v.value, old: v.value, oldEtch: e.parent_id || e.id }); },
   "w-more": () => { const e = S.peek; openWrite({ subject: e.entity_name, type: e.entity_type || "topic", property: e.property, scope: e.scope }); },
   "r-type": el => { S.r.type = el.dataset.v; S.r.sel = null; guard(viewReview); },
   "r-sel": el => { S.r.sel = el.dataset.v; S.r.mode = ""; renderQueue(); },
@@ -984,7 +1197,7 @@ const ACTIONS = {
   "r-save-edit": () => guard(saveEdit),
   "r-bulk": el => guard(async () => {
     const ids = [...S.r.checked];
-    if (!window.confirm(`${el.dataset.v === "approve" ? "Approve" : "Reject"} ${plural(ids.length, "proposed value")}?`)) return;
+    if (!window.confirm(`${el.dataset.v === "approve" ? "Publish" : "Discard"} ${plural(ids.length, "draft")}?`)) return;
     await decide(ids, el.dataset.v, "");
   }),
   "r-uncheck": () => { S.r.checked = new Set(); renderQueue(); },
@@ -1031,14 +1244,16 @@ document.addEventListener("keydown", e => {
   if ((k === "j" || e.key === "ArrowDown") && items[at + 1]) { e.preventDefault(); S.r.sel = items[at + 1].id; S.r.mode = ""; renderQueue(); }
   else if ((k === "k" || e.key === "ArrowUp") && items[at - 1]) { e.preventDefault(); S.r.sel = items[at - 1].id; S.r.mode = ""; renderQueue(); }
   else if (cur && cur.type === "candidate" && !S.r.mode) {
-    if (k === "a") guard(() => decide([cur.id], "approve", ""));
-    if (k === "r") { e.preventDefault(); S.r.mode = "reject"; renderDetail(); }
+    if (k === "p" || k === "a") guard(() => decide([cur.id], "approve", ""));
+    if (k === "d" || k === "r") { e.preventDefault(); S.r.mode = "reject"; renderDetail(); }
     if (k === "e") { e.preventDefault(); S.r.mode = "edit"; renderDetail(); }
   }
 });
 document.addEventListener("change", e => {
   const f = e.target.dataset.f; if (!f) return;
-  if (f === "r-src") { S.r.src = e.target.value; S.r.sel = null; return guard(viewReview); }
+  if (f === "r-src" || f === "r-wait") { S.r[f.slice(2)] = e.target.value; S.r.sel = null; return guard(viewReview); }
+  if (f === "v-scope") { S.v.scope = e.target.value; S.v.sel = 0; return guard(viewVersions); }
+  if (f === "u-agent" || f === "u-outcome") { S.u[f.slice(2)] = e.target.value; return guard(viewUsage); }
   if (f === "collection") {
     if (e.target.value && !S.cat.collections.some(c => c.name === e.target.value)) return toast("No collection with that name.");
     useCol(e.target.value);
