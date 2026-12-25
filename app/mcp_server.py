@@ -1,5 +1,6 @@
 """
-MCP interface — the seven tools an agent needs, and nothing it does not.
+MCP interface — what an agent needs for a task, every read REST has, and no
+operation that changes what is published.
 
 Mounted into the FastAPI app at /mcp and /v1/mcp (streamable HTTP, stateless,
 JSON responses), so one process serves both REST and MCP. Point any MCP client
@@ -16,11 +17,25 @@ Tools:
   record     — deposit what happened (passive capture), for later consolidation
   report_usage — say which beliefs a task worked from and how it ended
 
+Reads open to every key (narrowed to what the key may see):
+  etches     — every belief matching filters, across subjects
+  values     — values of properties compared by meaning, or the closest to a text
+  search     — what is known about a topic, grouped by subject
+  catalogue  — how much is known per collection, scope, kind and property
+  changes    — belief changes after a point in time
+  whoami     — what the calling key is and what it reads and writes
+
+Reads for the admin key or a UI token only (ADMIN_TOOLS; an agent key is
+refused and does not see them listed):
+  items, belief_history, dossier, trace, signal, context   one belief or signal
+  drafts, usage, scope_history, scope_diff                 review and change log
+  activity, config, erasures, stats                        operations
+
 What an agent sees is decided by its key: the collections it was granted in
-agents.yaml, approved knowledge only. Its deposits are stamped with its own
-scope and writer name. Operations (sleep, export, stats, dossier, history,
-review, erasure) are REST-only on purpose: an agent should not be able to
-delete memory or run operations by mistake.
+agents.yaml, published knowledge only. Its deposits are stamped with its own
+scope and writer name. Whatever changes knowledge or runs an operation
+(publish, discard, retire, train, restore, sleep, export, erasure) is REST-only
+on purpose: an agent cannot approve its own knowledge or delete memory.
 """
 from __future__ import annotations
 
@@ -40,9 +55,11 @@ mcp = FastMCP(
         "one named subject, and `associate` when you cannot name the subject. Deposit "
         "facts, decisions and outcomes worth keeping with `remember`; deposit what "
         "happened (a transcript, a tool result) with `record`. When a task ends, say "
-        "which beliefs it worked from and how it ended with `report_usage`. You see only approved "
-        "knowledge in the collections you were granted; a belief marked contested is "
-        "an open question, not a fact."
+        "which beliefs it worked from and how it ended with `report_usage`. `etches` lists "
+        "every belief of a kind across subjects, `values` the values of one property or "
+        "the closest in meaning to a text, `search` what is known about a topic. You see "
+        "only published knowledge in the collections you were granted; a belief marked "
+        "contested is an open question, not a fact."
     ),
     stateless_http=True,
     json_response=True,
@@ -271,3 +288,295 @@ def record(
     what you already know matters. Parameters as for `remember`."""
     return _deposit("record", data, source, scope, "deferred", metadata, occurred_at,
                     context, context_parent, source_record_id, actor)
+
+
+# ── reads open to every key ──────────────────────────────────────────────────
+
+@mcp.tool()
+def etches(
+    scope: str | list[str] | None = None,
+    property: str | list[str] | None = None,
+    entity_type: str | list[str] | None = None,
+    status: str | None = None,
+    min_confidence: float | None = None,
+    collection: str | list[str] | None = None,
+    kind: str | list[str] | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """EVERY belief matching the filters, across subjects — exhaustive, not
+    ranked. Use it for "every known fault of every product": name the
+    `property` (and `scope`, `entity_type`, `kind`, `collection` to narrow).
+    Newest first; page with `offset` until `offset + count >= total`."""
+    return _svc().etches(scope=scope, property=property, entity_type=entity_type,
+                         status=status, min_confidence=min_confidence, limit=limit,
+                         offset=offset, access=_reader(collection, kind)).model_dump()
+
+
+@mcp.tool()
+def values(
+    scope: str | list[str] | None = None,
+    property: str | list[str] | None = None,
+    entity: str | None = None,
+    q: str | None = None,
+    collection: str | list[str] | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Single values of properties compared by meaning (rules, lessons,
+    patterns). Without `q`: every value matching `scope` / `property` /
+    `entity`, newest first. With `q`: the values closest in meaning to that
+    text, e.g. the lessons that fit the situation at hand. Each value carries
+    its evidence and what it contradicts."""
+    return _svc().values(scope=scope, property=property, entity=entity, q=q, limit=limit,
+                         offset=offset, active_only=True,
+                         access=_reader(collection)).model_dump()
+
+
+@mcp.tool()
+def search(
+    q: str = "",
+    collection: str | list[str] | None = None,
+    kind: str | list[str] | None = None,
+    scope: str | list[str] | None = None,
+    property: str | list[str] | None = None,
+    entity_type: str | list[str] | None = None,
+    status: str | None = None,
+    origin: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """What is known about a topic, grouped by subject: found by words and by
+    meaning, narrowed by collection, kind, scope, property, subject type,
+    status (`contested`) and origin (`maintainer` | `learned`). Without `q` it
+    lists everything the filters allow. `facets` count the whole match."""
+    return _svc().search(q, access=_reader(collection), scope=scope, kinds=access._names(kind),
+                         properties=access._names(property),
+                         entity_types=access._names(entity_type), status=status,
+                         origin=origin, limit=limit, offset=offset)
+
+
+@mcp.tool()
+def catalogue(collection: str | list[str] | None = None) -> dict[str, Any]:
+    """How much is known: per collection, per scope, per kind and per property.
+    Use it to see what there is to ask about."""
+    return _svc().catalogue(access=_reader(collection))
+
+
+@mcp.tool()
+def changes(
+    since: str,
+    collection: str | list[str] | None = None,
+    kind: str | list[str] | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Every belief change after `since` (ISO-8601 or epoch seconds), newest
+    first: what you would have to re-read to be up to date."""
+    from app.service import parse_timestamp
+
+    ts = parse_timestamp(since)
+    if ts is None:
+        return {"error": "since: ISO-8601 time or epoch seconds"}
+    return _svc().changes(ts, access=_reader(collection, kind),
+                          limit=max(1, min(int(limit), 2000)))
+
+
+@mcp.tool()
+def whoami() -> dict[str, Any]:
+    """What the calling key is (admin, UI token or agent) and, for an agent,
+    which collections it reads and where it writes."""
+    from app.configstream import stream
+
+    p = access.current()
+    out: dict[str, Any] = {"kind": p.kind, "name": p.name, "preview": p.preview,
+                           "config": stream.current().version}
+    if p.is_agent:
+        out.update(reads=list(p.agent.reads), writes=p.agent.to_dict()["writes"])
+    return out
+
+
+# ── reads for the admin key or a UI token ────────────────────────────────────
+
+ADMIN_TOOLS = frozenset({
+    "items", "belief_history", "dossier", "trace", "signal", "context",
+    "drafts", "usage", "scope_history", "scope_diff",
+    "activity", "config", "erasures", "stats"})
+_REFUSED = {"error": "this key may not do that"}
+
+
+def _is_admin() -> bool:
+    return access.current().is_admin
+
+
+def _found(out, what: str, ref: str) -> dict[str, Any]:
+    if out is None:
+        return {"error": f"unknown {what}: {ref}"}
+    return out.model_dump() if hasattr(out, "model_dump") else out
+
+
+@mcp.tool()
+def items(etch_id: str) -> dict[str, Any]:
+    """The items of a list belief: each a belief of its own, with its content,
+    state, confidence, version and the drafts waiting for it."""
+    if not _is_admin():
+        return _REFUSED
+    return _found(_svc().items(etch_id), "belief", etch_id)
+
+
+@mcp.tool()
+def belief_history(etch_id: str) -> dict[str, Any]:
+    """The versions of one belief, or of one item of a list, oldest first:
+    what it said, when it changed, and when the fact behind it became true."""
+    if not _is_admin():
+        return _REFUSED
+    versions = _svc().history(etch_id)
+    if versions is None:
+        return {"error": f"unknown belief: {etch_id}"}
+    return {"etch_id": etch_id, "versions": versions}
+
+
+@mcp.tool()
+def dossier(etch_id: str) -> dict[str, Any]:
+    """Why a belief says what it says: the belief, its versions, the claims
+    behind it and the source signals those came from."""
+    if not _is_admin():
+        return _REFUSED
+    return _found(_svc().dossier(etch_id), "belief", etch_id)
+
+
+@mcp.tool()
+def trace(etch_id: str) -> dict[str, Any]:
+    """The whole story of one belief as one record: what is published, every
+    statement about it (also drafts and discarded ones), the signals behind
+    them, every decision and every version, with a SHA-256 digest."""
+    if not _is_admin():
+        return _REFUSED
+    return _found(_svc().trace(etch_id, by=access.current().actor), "belief", etch_id)
+
+
+@mcp.tool()
+def signal(signal_id: str) -> dict[str, Any]:
+    """What one deposited signal became: its status, the conversation it was
+    read in, the subjects it was found to be about, and the claims taken
+    from it."""
+    if not _is_admin():
+        return _REFUSED
+    return _found(_svc().signal(signal_id), "signal", signal_id)
+
+
+@mcp.tool()
+def context(context_id: str) -> dict[str, Any]:
+    """One conversation: what it has been about, and its signals in the order
+    they were said."""
+    if not _is_admin():
+        return _REFUSED
+    return _found(_svc().context(context_id), "context", context_id)
+
+
+@mcp.tool()
+def drafts(
+    type: str | list[str] | None = None,
+    collection: str | list[str] | None = None,
+    kind: str | list[str] | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """What waits for a person: drafts (`candidate`), beliefs that could not be
+    settled (`contested`), contradicting values (`conflict`) and beliefs not
+    confirmed lately (`stale`). `type="discarded"` lists what was discarded or
+    retired, newest first. Reading only: publishing and discarding are REST."""
+    if not _is_admin():
+        return _REFUSED
+    return _svc().inbox(access=_reader(collection), kinds=access._names(kind),
+                        types=access._names(type), limit=limit)
+
+
+@mcp.tool()
+def usage(
+    etch_id: str | None = None,
+    run_id: str | None = None,
+    agent: str | None = None,
+    outcome: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Runs, newest first, with the beliefs each used and the version of each
+    scope at the time. `etch_id` narrows to the runs that used one belief and
+    adds a summary by outcome."""
+    if not _is_admin():
+        return _REFUSED
+    return _svc().usage(etch_id=etch_id, run_id=run_id, agent=agent, outcome=outcome,
+                        limit=max(1, min(int(limit), 1000)), offset=max(0, int(offset)))
+
+
+@mcp.tool()
+def scope_history(scope: str | None = None, since: str | None = None,
+                  limit: int = 50) -> dict[str, Any]:
+    """Without `scope`: the current version of every scope. With it: every
+    change to what that scope publishes, newest first. `since` (ISO-8601 or
+    epoch seconds) keeps the changes from that time on and adds `base`, the
+    version that was current just before it."""
+    from app.service import parse_timestamp
+
+    if not _is_admin():
+        return _REFUSED
+    ts = parse_timestamp(since) if since else None
+    if since and ts is None:
+        return {"error": "since: ISO-8601 time or epoch seconds"}
+    return _svc().scope_versions(scope, limit=max(1, min(int(limit), 1000)), since=ts)
+
+
+@mcp.tool()
+def scope_diff(scope: str, from_version: int, to_version: int | None = None) -> dict[str, Any]:
+    """What differs in a scope between two of its versions (`to_version`
+    defaults to the current one): beliefs and list items added, changed and
+    retired, each as it stood before and after."""
+    if not _is_admin():
+        return _REFUSED
+    out = _svc().compare_versions(scope, from_version, to_version)
+    return out if out is not None else {"error": "no such version of this scope"}
+
+
+@mcp.tool()
+def activity(limit: int = 200, offset: int = 0) -> dict[str, Any]:
+    """What was trained, published, discarded, retired or downloaded, and
+    which configuration loaded or was refused. Ids and counts, no knowledge
+    text."""
+    if not _is_admin():
+        return _REFUSED
+    return _svc().activity(limit=max(1, min(int(limit), 1000)), offset=max(0, int(offset)))
+
+
+@mcp.tool()
+def config() -> dict[str, Any]:
+    """The configuration in force: its version and source, collections, agents
+    (never their keys), vocabulary and how each scope validates."""
+    if not _is_admin():
+        return _REFUSED
+    return _svc().config_info()
+
+
+@mcp.tool()
+def erasures() -> dict[str, Any]:
+    """Every erasure performed: id, time, reason and counts. No personal data."""
+    if not _is_admin():
+        return _REFUSED
+    return {"erasures": _svc().stores.right.erasures()}
+
+
+@mcp.tool()
+def stats() -> dict[str, Any]:
+    """Queue depths and counts: signals, claims, entities, beliefs, contested."""
+    if not _is_admin():
+        return _REFUSED
+    return _svc().stats()
+
+
+async def _list_tools():
+    """An agent key is shown only the tools it may call."""
+    tools = await mcp.list_tools()
+    if _is_admin():
+        return tools
+    return [t for t in tools if t.name not in ADMIN_TOOLS]
+
+
+mcp._mcp_server.list_tools()(_list_tools)

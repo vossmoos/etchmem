@@ -550,7 +550,66 @@ def test_mcp_tools_answer_for_the_agent_behind_the_key(svc, monkeypatch):
         assert _mcp(c, None).status_code == 401
         names = {t["name"] for t in _mcp(c, "k-reader").json()["result"]["tools"]}
         assert names == {"brief", "recall", "know", "associate", "remember", "record",
-                         "report_usage"}
+                         "report_usage", "etches", "values", "search", "catalogue",
+                         "changes", "whoami"}
+
+
+def test_mcp_reads_everything_rest_reads_and_keeps_admin_reads_from_agents(svc, monkeypatch):
+    from app import mcp_server
+
+    _seed(svc)
+    monkeypatch.setattr(app_main, "MemoryService", lambda: svc)
+    with TestClient(app_main.app) as c:
+        # an agent: the open reads, narrowed to its collections like REST
+        rest = _client("k-reader").get("/v1/etches").json()
+        got = _mcp(c, "k-reader", "etches")
+        assert got["total"] == rest["total"] > 0
+        assert {e["id"] for e in got["etches"]} == {e["id"] for e in rest["etches"]}
+        assert _mcp(c, "k-ebdr", "etches")["total"] == _client("k-ebdr").get("/v1/etches").json()["total"]
+        assert _mcp(c, "k-reader", "catalogue") == _client("k-reader").get("/v1/catalogue").json()
+        assert _mcp(c, "k-reader", "search", {"q": "Acme"})["total"] == \
+            _client("k-reader").get("/v1/search", params={"q": "Acme"}).json()["total"]
+        assert "values" in _mcp(c, "k-reader", "values")
+        assert "changes" in _mcp(c, "k-reader", "changes", {"since": "2000-01-01"})
+        assert "error" in _mcp(c, "k-reader", "changes", {"since": "not a time"})
+        who = _mcp(c, "k-ebdr", "whoami")
+        assert (who["kind"], who["name"]) == ("agent", "ebdr") and who["writes"]["scope"] == "ebdr"
+
+        # ... and every admin read is refused, whatever the arguments
+        some = rest["etches"][0]["id"]
+        args = {"items": {"etch_id": some}, "belief_history": {"etch_id": some},
+                "dossier": {"etch_id": some}, "trace": {"etch_id": some},
+                "signal": {"signal_id": "x"}, "context": {"context_id": "x"},
+                "scope_diff": {"scope": "ebdr", "from_version": 0}}
+        for tool in sorted(mcp_server.ADMIN_TOOLS):
+            assert _mcp(c, "k-ebdr", tool, args.get(tool))["error"] == "this key may not do that", tool
+
+        # the admin key sees all tools and gets what REST gives
+        admin = _client("k-admin")
+        names = {t["name"] for t in _mcp(c, "k-admin").json()["result"]["tools"]}
+        assert mcp_server.ADMIN_TOOLS <= names and len(names) == 27
+        assert _mcp(c, "k-admin", "drafts")["total"] == admin.get("/v1/inbox").json()["total"]
+        assert _mcp(c, "k-admin", "drafts", {"type": "discarded"})["total"] == \
+            admin.get("/v1/inbox", params={"type": "discarded"}).json()["total"]
+        assert _mcp(c, "k-admin", "scope_history") == admin.get("/v1/history").json()
+        scope = admin.get("/v1/history").json()["scopes"][0]["scope"]
+        assert _mcp(c, "k-admin", "scope_history", {"scope": scope}) == \
+            admin.get("/v1/history", params={"scope": scope}).json()
+        assert _mcp(c, "k-admin", "scope_diff", {"scope": scope, "from_version": 0}) == \
+            admin.get("/v1/history/diff", params={"scope": scope, "from": 0}).json()
+        assert "error" in _mcp(c, "k-admin", "scope_diff", {"scope": "nowhere", "from_version": 9})
+        assert _mcp(c, "k-admin", "belief_history", {"etch_id": some})["versions"] == \
+            admin.get(f"/v1/etch/{some}/history").json()["versions"]
+        assert _mcp(c, "k-admin", "dossier", {"etch_id": some})["etch"]["id"] == some
+        assert _mcp(c, "k-admin", "trace", {"etch_id": some})["digest"] == \
+            admin.get(f"/v1/etch/{some}/trace").json()["digest"]
+        assert "error" in _mcp(c, "k-admin", "trace", {"etch_id": "no::such"})
+        assert "error" in _mcp(c, "k-admin", "signal", {"signal_id": "nope"})
+        assert _mcp(c, "k-admin", "usage")["total"] == admin.get("/v1/usage").json()["total"]
+        assert _mcp(c, "k-admin", "stats")["etches"] == admin.get("/v1/stats").json()["etches"]
+        assert "k-ebdr" not in str(_mcp(c, "k-admin", "config"))
+        assert "erasures" in _mcp(c, "k-admin", "erasures")
+        assert "events" in _mcp(c, "k-admin", "activity") or "activity" in _mcp(c, "k-admin", "activity")
 
 
 # ── upgrade ──────────────────────────────────────────────────────────────────

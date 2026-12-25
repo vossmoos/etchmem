@@ -224,6 +224,10 @@ belief, or the item of a list it names):
 - **A discard is remembered**: the value stated again is evidence only. After
   `reopen_after_signals` new statements (default 3, `0` = never) it is shown to
   a person again as a draft, with when and why it was discarded.
+- **A discard can be undone**: `GET /v1/inbox?type=discarded` lists what was
+  discarded or retired, newest first. `POST /v1/review/{claim_id}` with
+  `approve` publishes it after all; with `reopen` it goes back to the drafts
+  and waits for a person.
 
 `review` is set on a property in `ext/*.yaml`, or per scope and kind in
 `review.yaml` ([example](config.example/review.yaml)):
@@ -341,16 +345,16 @@ return to.
   person wrote, one restore: whatever changes in it is one version, with who
   published it (`auto` for automatic validation) and, for a person, their note.
 - A draft, a discard and a confirmation publish nothing: no version.
-- `GET /v1/versions` lists the current version of every scope;
-  `GET /v1/versions?scope=sales` that scope's history.
-- `GET /v1/versions/diff?scope=sales&from=8&to=11` lists what differs: beliefs
+- `GET /v1/history` lists the current version of every scope;
+  `GET /v1/history?scope=sales` that scope's history.
+- `GET /v1/history/diff?scope=sales&from=8&to=11` lists what differs: beliefs
   and list items added, changed and retired, each as it stood before and after.
-- `GET /v1/versions?scope=sales&since=2026-12-25T00:00` keeps the versions from
+- `GET /v1/history?scope=sales&since=2026-12-25T00:00` keeps the versions from
   that time on and returns `base`, the version that was current just before
   it. A diff from `base` is everything that changed since then; a restore to
   `base` undoes it.
 - **Restore** publishes earlier content again as the next version
-  (`POST /v1/versions/restore` for a scope, `POST /v1/etch/{id}/restore` for one
+  (`POST /v1/history/restore` for a scope, `POST /v1/etch/{id}/restore` for one
   belief or one item). Nothing is rewound and nothing in between is lost. What
   a person restored holds like anything a person published: the statements it
   replaces are discarded and can be reopened.
@@ -359,8 +363,8 @@ A version names beliefs and their own version numbers, never their text, so
 erasure reaches it: the text lives in each belief's history only.
 
 ```bash
-curl "localhost:8000/v1/versions/diff?scope=sales&from=8" -H "Authorization: Bearer $KEY"
-curl -X POST localhost:8000/v1/versions/restore -H "Authorization: Bearer $KEY" \
+curl "localhost:8000/v1/history/diff?scope=sales&from=8" -H "Authorization: Bearer $KEY"
+curl -X POST localhost:8000/v1/history/restore -H "Authorization: Bearer $KEY" \
   -H 'content-type: application/json' \
   -d '{"scope": "sales", "version": 8, "note": "The March import was wrong."}'
 ```
@@ -1159,17 +1163,17 @@ existing clients).
 | `GET /erasures` | Erasure tombstones: id, time, reason, counts. No personal data. |
 | `GET /stats` | Queue depths + counts (signals/claims/entities/etches/contested). |
 | `GET /brief` | The complete instructions the caller may use, grouped by subject, versioned, also as prompt text. `run_id` records it as used by that run. |
-| `GET /versions`, `GET /versions?scope=` | The current version of every scope; one scope's history. |
-| `GET /versions/diff?scope=&from=&to=` | What differs between two versions of a scope. |
-| `POST /versions/restore` | Publish again what a scope said at an earlier version, as its next version. |
+| `GET /history`, `GET /history?scope=`, `&since=` | The current version of every scope; one scope's history. |
+| `GET /history/diff?scope=&from=&to=` | What differs between two versions of a scope. |
+| `POST /history/restore` | Publish again what a scope said at an earlier version, as its next version. |
 | `POST /etch/{id}/restore` | The same for one belief or one item of a list. |
 | `POST /usage` | A run reports the beliefs it worked from and how it ended. |
 | `GET /usage` | Runs with what each used; by belief, run, agent or outcome. |
 | `GET /whoami` | What the calling key is: admin, person or agent, and what it reads and writes. |
 | `GET /catalogue` | How much is known per collection, scope, kind and property. |
 | `GET /changes?since=` | Belief changes after a point in time. |
-| `GET /inbox` | What waits for a person: drafts, disputed beliefs, contradictions, stale beliefs. |
-| `POST /review/{claim_id}` | Publish (`approve`) or discard (`reject`) one draft. |
+| `GET /inbox` | What waits for a person: drafts, disputed beliefs, contradictions, stale beliefs. `?type=discarded`: what was discarded or retired. |
+| `POST /review/{claim_id}` | Publish (`approve`) or discard (`reject`) one draft; move a discard back to the drafts (`reopen`). |
 | `POST /retire` | Take a value out of force. |
 | `POST /train` | Write knowledge as a maintainer (`direct` or `text`). |
 | `POST /confirm` | Say a belief still holds; it leaves the "not confirmed lately" queue. |
@@ -1213,7 +1217,9 @@ accounts.
   queue is grouped by subject and filters by type, reason, source and text; a
   whole subject, or everything the filters show, is decided in one action. The
   same page lists disputed beliefs and contradictions (keep one) and beliefs
-  not confirmed lately (still valid, or retire).
+  not confirmed lately (still valid, or retire). **Discarded** keeps what was
+  discarded or retired, with when and why: publish it after all, edit and
+  publish, or move it back to the drafts (`B`).
 - **Changes** — per scope, every change to what is published, with how it
   came about and what it added, changed and retired. Set a date and time (or
   *Today*, *Yesterday*, *7 days*) to get everything that changed since then as
@@ -1258,8 +1264,11 @@ dossier, print to PDF) is at `/explorer`. Disable both with
 
 ## MCP interface
 
-Seven tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
-`/mcp`; stateless, JSON responses):
+Over streamable HTTP at `http://localhost:8000/v1/mcp` (also `/mcp`;
+stateless, JSON responses). MCP reads everything REST reads; it changes
+nothing that is published.
+
+**For a task** (every key):
 
 | Tool | For |
 |------|-----|
@@ -1270,6 +1279,29 @@ Seven tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
 | `remember` | Deposit something worth keeping. |
 | `record` | Deposit what happened (passive capture), for later consolidation. |
 | `report_usage` | Say which beliefs a task worked from and how it ended. |
+
+**More reads** (every key, narrowed to what the key may see):
+
+| Tool | For |
+|------|-----|
+| `etches` | Every belief matching filters, across subjects; paged. |
+| `values` | Values of properties compared by meaning, or the closest to a text. |
+| `search` | What is known about a topic, grouped by subject. |
+| `catalogue` | How much is known per collection, scope, kind and property. |
+| `changes` | Belief changes after a point in time. |
+| `whoami` | What the calling key is and what it reads and writes. |
+
+**Admin reads** (the admin key or a UI token; an agent key is refused and does
+not see them listed):
+
+| Tool | For |
+|------|-----|
+| `items`, `belief_history`, `dossier`, `trace` | One belief: its list items, versions, sources, whole record. |
+| `signal`, `context` | What a deposited signal became; one conversation. |
+| `drafts` | What waits for a person; `type="discarded"` for what was discarded. |
+| `usage` | Runs with the beliefs they used and how they ended. |
+| `scope_history`, `scope_diff` | The change log of a scope; what differs between two versions. |
+| `activity`, `config`, `erasures`, `stats` | Operations, read-only. |
 
 ```json
 {
@@ -1283,9 +1315,18 @@ Seven tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
 }
 ```
 
-What the tools return is decided by the key: the agent's collections, approved
-knowledge only; its deposits go to its own scope. Operations, review, training
-and erasure are REST-only on purpose.
+What the tools return is decided by the key: the agent's collections, published
+knowledge only; its deposits go to its own scope. Whatever changes knowledge or
+runs an operation (publish, discard, retire, train, restore, sleep, export,
+erasure) is REST-only on purpose: an agent cannot approve its own knowledge.
+
+### A skill for agents
+
+[`skills/etchmem/SKILL.md`](skills/etchmem/SKILL.md) tells an agent in which
+order to use the tools during a task: `brief` at the start, `know` / `recall` /
+`associate` / `values` before acting, `remember` what it learned,
+`report_usage` at the end, and what not to deposit. Install it where your agent
+reads skills, or paste its text into the system prompt.
 
 ## Export: your knowledge as training data
 

@@ -20,7 +20,9 @@ from app.agents import (                               # noqa: E402
 from app.embeddings import FakeEmbedding               # noqa: E402
 from app.service import MemoryService                  # noqa: E402
 
-EXPECTED_TOOLS = {"brief", "recall", "know", "associate", "remember", "record", "report_usage"}
+AGENT_TOOLS = {"brief", "recall", "know", "associate", "remember", "record", "report_usage",
+               "etches", "values", "search", "catalogue", "changes", "whoami"}
+EXPECTED_TOOLS = AGENT_TOOLS | mcp_server.ADMIN_TOOLS
 
 
 class StubExtractor(ClaimExtractor):
@@ -50,9 +52,13 @@ def _install_service() -> MemoryService:
 
 def test_all_tools_registered():
     names = {t.name for t in mcp_server.mcp._tool_manager.list_tools()}
-    # Exactly these: operations and erasure are REST-only, so an agent cannot
-    # run them by mistake.
+    # Exactly these: every read, and nothing that changes what is published
+    # or runs an operation. Those are REST-only.
     assert names == EXPECTED_TOOLS
+    assert len(mcp_server.ADMIN_TOOLS) == 14 and not (AGENT_TOOLS & mcp_server.ADMIN_TOOLS)
+    for forbidden in ("review", "publish", "retire", "train", "restore", "forget", "sleep",
+                      "export", "consolidate"):
+        assert forbidden not in names
 
 
 def test_mcp_mounted_on_fastapi_app():
