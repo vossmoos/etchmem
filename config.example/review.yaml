@@ -1,0 +1,30 @@
+# How incoming knowledge is validated before agents read it. Optional: without
+# this file the vocabulary (ext/*.yaml) decides alone.
+#
+# Every statement is compared with what is published:
+#   confirms   it states what is published          -> counts as evidence
+#   new        nothing is published for it yet      -> a new belief, or a new item of a list
+#   change     it differs from, or denies, what is published
+#
+#   auto       new and change are validated automatically (evidence thresholds,
+#              then recency and source trust, then the conflict model). A change
+#              that cannot be settled stays a draft; what is published stays.
+#   changes    new is automatic; a change waits for a person.
+#   required   everything waits for a person.
+#
+# The most specific setting applies: a property within a scope, a kind within a
+# scope, `review:` on the property in ext/, the default for the kind.
+defaults:
+  fact: auto
+  experience: auto
+  instruction: required
+  reopen_after_signals: 3      # a discarded value is shown again after this many
+                               # new statements of it; 0 = a discard is final
+
+scopes:
+  # Scope names; * and ? match. The first pattern that matches a scope applies.
+  "support*":
+    fact: changes              # support may add knowledge, not overwrite it
+  products:
+    "*": required              # every kind
+    reopen_after_signals: 0

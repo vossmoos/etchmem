@@ -5,7 +5,10 @@
 #   instruction  what agents must do. New values need a person's approval
 #                unless a maintainer wrote them (Train in the console).
 #   experience   what worked or failed. Used at once; `auto_min_signals`
-#                raises the bar, `review: required` puts a person in between.
+#                raises the bar, `review: changes` lets a person decide when a
+#                new statement contradicts a published one, `review: required`
+#                puts a person in front of everything. See review.yaml for
+#                settings per scope.
 #
 # instruction and experience hold several values per subject, compare them by
 # meaning (a restated rule is the same rule) and keep the full wording.

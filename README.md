@@ -136,6 +136,7 @@ config/
   ext/*.yaml          vocabulary: properties with their kind, subject types, sources
   collections.yaml    saved views over the knowledge
   agents.yaml         which agent reads which collections, and where it writes
+  review.yaml         optional: who validates new and changed knowledge
 ```
 
 - **Default: a folder.** `ETCHMEM_CONFIG_DIR` (default `./config`, `/config`
@@ -169,17 +170,77 @@ properties:
   - name: pricing_model        # kind: fact is the default
 ```
 
-| Kind | Meaning | New values |
-|------|---------|------------|
-| `fact` | What is true about a subject. | Used at once. |
-| `instruction` | What agents must do. | Wait for a person's approval, unless a maintainer wrote them. |
-| `experience` | What worked or failed. | Used at once; raise the bar with `auto_min_sources` / `auto_min_signals`, or set `review: required`. |
+| Kind | Meaning | Default `review` |
+|------|---------|------------------|
+| `fact` | What is true about a subject. | `auto` |
+| `instruction` | What agents must do. | `required`, unless a maintainer wrote it. |
+| `experience` | What worked or failed. | `auto`; raise the bar with `auto_min_sources` / `auto_min_signals`. |
 
-`instruction` and `experience` properties hold several values per subject,
-compare them by meaning and keep the full wording (`multi`, `match: meaning`,
-`detail`). `review: required | auto` overrides the default of any property;
+`instruction` and `experience` properties are lists, compare items by meaning
+and keep the full wording (`multi`, `match: meaning`, `detail`).
 `stale_after_days` lists a belief in the inbox when nothing confirmed it for
 that long. Kinds add a dimension; the one shared memory stays.
+
+### Two shapes of belief
+
+| Shape | Form | Declared |
+|-------|------|----------|
+| single | `Subject.property = value` | the default |
+| list | `Subject.property = [belief, belief, ...]` | `multi: true` |
+
+An item of a list is a belief of its own: a **name** (its identity in the
+list), a **content** (the wording behind the name; the name itself when nothing
+more was said), and its own evidence, confidence and history. Its id is
+readable: `company_acme::known_fault::wrong_icp`. `GET /v1/etch/{id}/items`
+lists the items of a list; an item's id works on `history`, `dossier`, `trace`
+and `report`. Reads (`recall`, `know`, `etches`, `brief`) return the list as
+before, with the names in `current_value` and the contents in `details`. Depth
+stops at two levels; an item that needs properties of its own becomes a subject
+linked by a `relation`.
+
+### Validation: confirms, new, change
+
+Every statement is compared with what is **published** for its target (a single
+belief, or the item of a list it names):
+
+| Class | The statement | With `review: auto` | `changes` | `required` |
+|-------|---------------|---------------------|-----------|------------|
+| confirms | states what is published | evidence | evidence | evidence |
+| new | has nothing published to compare with | automatic | automatic | person |
+| change | differs from what is published, or denies it | automatic | person | person |
+
+- **Automatic validation** needs the evidence threshold (`auto_min_sources`,
+  `auto_min_signals`) and, for a change, a verdict: the routing gate (newer and
+  about as trusted, or clearly more trusted), then the conflict model. A change
+  that cannot be settled **stays a draft** and what is published stays as it
+  was (`claims_disputed` on `/sleep`). Only knowledge that disagrees before
+  anything was published is published as `contested`.
+- **A person** publishes or discards a draft. Publishing a change replaces what
+  it competes with: the other value of a single belief, the other content of
+  the same item.
+- **For a list item**, the same name with another content is a change to that
+  item. Naming the item, or repeating its content, confirms it. Two items that
+  contradict each other stay linked for a person; neither is changed.
+- **A discard is remembered**: the value stated again is evidence only. After
+  `reopen_after_signals` new statements (default 3, `0` = never) it is shown to
+  a person again as a draft, with when and why it was discarded.
+
+`review` is set on a property in `ext/*.yaml`, or per scope and kind in
+`review.yaml` ([example](config.example/review.yaml)):
+
+```yaml
+defaults: {fact: auto, experience: auto, instruction: required}
+scopes:
+  "support*":
+    fact: changes                 # support may add knowledge, not overwrite it
+    properties: {known_fault: required}
+  policy:
+    "*": required
+    reopen_after_signals: 0
+```
+
+The most specific setting applies: a property within a scope, a kind within a
+scope, the property in the vocabulary, the default for the kind.
 
 ### Collections and agents
 
@@ -218,14 +279,17 @@ call with that key:
 
 There are no users or groups in this edition: an agent is the unit of access.
 
-### Review: what is proposed, what is in force
+### Drafts: what is proposed, what is published
 
-A value that needs approval is held as a **candidate**. Agents do not see it
-and the belief stays as it was. It shows up in the inbox (`GET /v1/inbox`, or
-the console) with who proposed it, the source text and what is in force now.
+A statement that is not validated yet is held as a **draft** (a candidate).
+Agents do not see it and the belief stays as it was. It shows up in the inbox
+(`GET /v1/inbox`, or the console) with who proposed it, the source text, what is
+in force now, and why it waits (`waiting_for`: `person`, `evidence`, `disputed`
+or `reopened`).
 
-- **Approve** puts it in force at once. **Reject** keeps it out, also when the
-  same thing is stated again in other words.
+- **Approve** puts it in force at once and replaces what it competes with.
+  **Reject** keeps it out, also when the same thing is stated again in other
+  words, until it is reopened (above).
 - **Retire** takes a value that is in force out of force; its history stays.
 - A belief with no value left in force is `deprecated`: gone from every read,
   kept for history.
@@ -260,8 +324,89 @@ maintainer end up in the same belief, each marked with its origin.
 `GET /v1/brief` (MCP tool `brief`) returns **all** instructions the caller may
 use, grouped by subject, as structured items and as text ready for a prompt.
 It is exhaustive, not a search, so a rule cannot be missing because it ranked
-badly. `version` changes exactly when the content does: an agent can record
-which rules a run was based on.
+badly. `version` names the version of each scope it was read from
+(`outreach@12`), so an agent can record which knowledge a run was based on;
+`digest` changes exactly when the content of this brief does.
+
+### Versions: what was published together
+
+Knowledge is published or it is a draft, for everyone; there is no version an
+agent is pinned to. What exists is a **record**: each time the published
+knowledge of a scope changes, the scope gets its next number.
+
+- **One step is one version.** A worker run, one published draft, one thing a
+  person wrote, one restore: whatever changes in it is one version, with who
+  published it (`auto` for automatic validation) and, for a person, their note.
+- A draft, a discard and a confirmation publish nothing: no version.
+- `GET /v1/versions` lists the current version of every scope;
+  `GET /v1/versions?scope=sales` that scope's history.
+- `GET /v1/versions/diff?scope=sales&from=8&to=11` lists what differs: beliefs
+  and list items added, changed and retired, each as it stood before and after.
+- **Restore** publishes earlier content again as the next version
+  (`POST /v1/versions/restore` for a scope, `POST /v1/etch/{id}/restore` for one
+  belief or one item). Nothing is rewound and nothing in between is lost. What
+  a person restored holds like anything a person published: the statements it
+  replaces are discarded and can be reopened.
+
+A version names beliefs and their own version numbers, never their text, so
+erasure reaches it: the text lives in each belief's history only.
+
+```bash
+curl "localhost:8000/v1/versions/diff?scope=sales&from=8" -H "Authorization: Bearer $KEY"
+curl -X POST localhost:8000/v1/versions/restore -H "Authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"scope": "sales", "version": 8, "note": "The March import was wrong."}'
+```
+
+### Usage: which run worked from which knowledge
+
+A run reports the beliefs it relied on and, when it knows, how it ended. The
+version of each scope at that moment is recorded with it.
+
+```bash
+curl -X POST localhost:8000/v1/usage -H "Authorization: Bearer $AGENT_KEY" \
+  -H 'content-type: application/json' -d '{
+    "run_id": "job-1042", "outcome": "failure", "note": "Bounced.",
+    "beliefs": ["company_acme::tier", "company_acme::known_fault::wrong_icp"]}'
+```
+
+- `run_id` is the agent's own id for the task. The same run may report several
+  times: beliefs add up, a later `outcome` replaces. `outcome` is a free word
+  (`success`, `failure`, or your own).
+- A belief id is `id` in `recall` and `know`, `etch_id` or `item_id` in a brief.
+- `GET /v1/brief?run_id=job-1042` records everything the brief handed out as
+  used by that run, without a separate report.
+- `GET /v1/usage` lists runs with what each used; `?etch_id=` narrows to one
+  belief (a list answers for its items, an item for its list) and adds a
+  summary by outcome. A belief the run used in an older version than the one
+  published now is marked `outdated`.
+- MCP tool: `report_usage`.
+
+Only ids, versions, the outcome and the note are stored. The run's own data
+stays with the agent, and erasing a subject removes it from this record.
+
+### Upgrading to validated changes and list items
+
+- The database is migrated in place on start (three columns on beliefs, one on
+  review records). Nothing published is withdrawn.
+- **A change that cannot be settled no longer overwrites a published belief.**
+  Before, such a belief took the best-supported value and was marked
+  `contested`; now the published value stays and the new statement waits as a
+  draft marked `disputed`. Beliefs that are contested today keep their value.
+- **Another wording for a known list item is validated.** Before, the newest
+  wording replaced the old one silently. With `review: auto` the outcome is the
+  same when the newer source is about as trusted; elsewhere it waits.
+- **A rejected or retired value is shown again** after three new statements of
+  it. Set `reopen_after_signals: 0` to keep discards final.
+- **Items of existing lists** get their own row the next time their list is
+  folded; their history starts there. The list's own history is unchanged.
+- `review: changes` and `review.yaml` are new and optional.
+- **`version` of a brief** is now `scope@number` instead of a content hash;
+  the hash is still there as `digest`.
+- **Scope versions start counting now.** History from before this release is
+  in each belief's own versions; a compare reaches back to it.
+- The console's Review page is now **Drafts**; *Approve* and *Reject* are
+  *Publish* and *Discard*. The API keeps `approve` and `reject`.
 
 ### Upgrading from 0.5
 
@@ -418,9 +563,11 @@ properties:
 The extractor then returns a 2-5 word **label** as `value` and the full wording
 as `detail`. The label decides identity: the same label from a second ticket
 is corroboration (confidence rises), not a new claim. The detail is not part of
-the claim hash. When a label is asserted again, the detail with the **latest
-event time** wins, and older wordings stay in the version history. An older
-signal arriving late never overwrites a newer wording.
+the claim hash. When a label of a single belief is asserted again, the detail
+with the **latest event time** wins, and older wordings stay in the version
+history. An older signal arriving late never overwrites a newer wording. For an
+item of a list, another wording is a statement of its own and is validated as a
+change to that item (see [Validation](#validation-confirms-new-change)).
 
 `current_value` keeps the label(s). The wording is in `details`
 (`[{"value": label, "detail": wording}]`) on recall, `know`, `export`,
@@ -996,19 +1143,26 @@ existing clients).
 | `GET /etches` | **Every** belief matching filters — `scope`, `property`, `entity_type` (repeat or comma-separate), `status`, `min_confidence`; paged with `limit`/`offset`, `total` counts all matches. Writes nothing to disk. |
 | `GET /values` | Single values of `match: meaning` properties: every one matching `scope` / `property` / `entity`, or with `q` the closest in meaning. Evidence and contradictions per value. |
 | `POST /admin/consolidate` | Fold restated values and mark contradicting ones. Dry run by default. |
-| `GET /etch/{id}/history` | Version timeline of one belief. |
+| `GET /etch/{id}/history` | Version timeline of one belief, or of one item of a list. |
+| `GET /etch/{id}/items` | The items of a list, each a belief of its own: content, state, confidence, version, waiting drafts. |
 | `GET /etch/{id}/dossier` | Full provenance: etch + versions + claims + source signals. |
 | `GET /signal/{id}` | What one signal became: status, context, focus, subjects, associations, claims. |
 | `GET /context/{id}` | One conversation: its focus and its signals in order. |
 | `POST /forget` | Erase a subject, source records or signals; returns the erasure report. |
 | `GET /erasures` | Erasure tombstones: id, time, reason, counts. No personal data. |
 | `GET /stats` | Queue depths + counts (signals/claims/entities/etches/contested). |
-| `GET /brief` | The complete instructions the caller may use, grouped by subject, versioned, also as prompt text. |
+| `GET /brief` | The complete instructions the caller may use, grouped by subject, versioned, also as prompt text. `run_id` records it as used by that run. |
+| `GET /versions`, `GET /versions?scope=` | The current version of every scope; one scope's history. |
+| `GET /versions/diff?scope=&from=&to=` | What differs between two versions of a scope. |
+| `POST /versions/restore` | Publish again what a scope said at an earlier version, as its next version. |
+| `POST /etch/{id}/restore` | The same for one belief or one item of a list. |
+| `POST /usage` | A run reports the beliefs it worked from and how it ended. |
+| `GET /usage` | Runs with what each used; by belief, run, agent or outcome. |
 | `GET /whoami` | What the calling key is: admin, person or agent, and what it reads and writes. |
 | `GET /catalogue` | How much is known per collection, scope, kind and property. |
 | `GET /changes?since=` | Belief changes after a point in time. |
-| `GET /inbox` | What waits for a person: proposed values, disputed beliefs, contradictions, stale beliefs. |
-| `POST /review/{claim_id}` | Approve or reject one proposed value. |
+| `GET /inbox` | What waits for a person: drafts, disputed beliefs, contradictions, stale beliefs. |
+| `POST /review/{claim_id}` | Publish (`approve`) or discard (`reject`) one draft. |
 | `POST /retire` | Take a value out of force. |
 | `POST /train` | Write knowledge as a maintainer (`direct` or `text`). |
 | `POST /confirm` | Say a belief still holds; it leaves the "not confirmed lately" queue. |
@@ -1018,14 +1172,14 @@ existing clients).
 | `GET /activity` | Who trained, approved, rejected, retired or downloaded a report; which configuration loaded. |
 | `GET /config`, `POST /config/reload` | The configuration in force (read-only); re-read it now. |
 | `GET /health` | Liveness + active config (database engine, configuration version, whether a key is required). Never needs a key. |
-| `GET /ui` | **Console** — search, review, agents, configuration, activity. |
+| `GET /ui` | **Console** — search, drafts, versions, usage, agents, configuration, activity. |
 | `GET /explorer` | **Beliefs Explorer** — report UI with time-travel. |
 
 `recall`, `etches`, `values`, `know`, `associate` and `brief` take `collection`
 (and where it applies `kind`) to narrow a read. Agent keys reach `remember`,
 `recall`, `associate`, `entity/.../etches`, `etches`, `values`, `brief`,
-`catalogue`, `changes` and `whoami`; everything else needs an admin key or a
-UI token.
+`catalogue`, `changes`, `whoami` and `POST /usage`; everything else needs an
+admin key or a UI token.
 
 REST, any language, any agent framework. Interactive docs at
 `http://localhost:8000/docs`.
@@ -1043,20 +1197,30 @@ accounts.
   *Filter* lists them all, including *see what one agent sees*. Click a belief
   to open its panel. `/` focuses the search from
   anywhere.
-- **Review** — what agents brought in and a person must decide: proposed values (approve,
-  reject with a reason, or edit and approve), disputed beliefs and
-  contradictions (keep one), beliefs not confirmed lately (still valid, or
-  retire). Proposed and in-force values side by side, with the source text.
-  `J`/`K` move, `A` approves, `R` rejects, `E` edits. The queue is grouped by
-  subject and filters by type, proposing source and text; a whole subject, or
-  everything the filters show, is approved or rejected in one action.
+- **Drafts** — knowledge that is not published yet. Each draft says whether
+  it is new or a change to what is published, and why it waits (needs a
+  decision, disputed change, stated again after a discard, waits for
+  evidence). The draft and what is published stand side by side, a change is
+  shown word by word, with the source text. Publish, discard with a reason, or
+  edit and publish; `J`/`K` move, `P` publishes, `D` discards, `E` edits. The
+  queue is grouped by subject and filters by type, reason, source and text; a
+  whole subject, or everything the filters show, is decided in one action. The
+  same page lists disputed beliefs and contradictions (keep one) and beliefs
+  not confirmed lately (still valid, or retire).
+- **Versions** — per scope, every version with who published it and what it
+  added, changed and retired. A version is compared with the one before it or
+  with the current one, belief by belief; *Restore* publishes it again.
+- **Usage** — runs with their outcome, the version of the knowledge they read,
+  and the beliefs they used; a belief that changed since is marked.
 - **Add knowledge** (on Search) — a person writes any property of any subject
   in any scope: one item as written, or free text for etchmem to file. *Edit*
   on a belief replaces one value. In force at once, under the writer's name.
-- **The belief panel** — opened from Search, Review or Activity; one place for
+- **The belief panel** — opened from anywhere a belief is named; one place for
   a belief's whole story: overview (values with *Edit* and *Retire*, evidence,
-  the record's digest), timeline, every statement (also held and rejected
-  ones), versions and source texts. *Download report* gives a printable
+  the record's digest), timeline, every statement (also drafts and discarded
+  ones), versions (each can be restored), the runs that used it, and source
+  texts. A list shows its items, each with its state and waiting drafts; an
+  item opens as a belief of its own. *Download report* gives a printable
   provenance record (save it as PDF), the same record as JSON, or W3C
   PROV-JSON.
 - The navigation lists collections of the configuration as shortcuts (the
@@ -1067,7 +1231,7 @@ accounts.
   and each agent's brief as text.
   Read-only: permissions are changed in the configuration.
 - **Configuration** — the version in force, where it comes from, why a change
-  was refused, the vocabulary. Read-only.
+  was refused, the vocabulary, and how each scope validates. Read-only.
 - **Activity** — who did what.
 
 The provenance record has fixed sections (subject, what is in force, the rule
@@ -1083,7 +1247,7 @@ dossier, print to PDF) is at `/explorer`. Disable both with
 
 ## MCP interface
 
-Six tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
+Seven tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
 `/mcp`; stateless, JSON responses):
 
 | Tool | For |
@@ -1094,6 +1258,7 @@ Six tools, over streamable HTTP at `http://localhost:8000/v1/mcp` (also
 | `associate` | Beliefs for a phrase, their subjects, and what those connect to. |
 | `remember` | Deposit something worth keeping. |
 | `record` | Deposit what happened (passive capture), for later consolidation. |
+| `report_usage` | Say which beliefs a task worked from and how it ended. |
 
 ```json
 {
@@ -1302,7 +1467,9 @@ Covered: entity-boundary (no contamination), corroboration raising confidence,
 recency supersession + versioning, genuine conflict → contested (LLM invoked),
 time-travel recall, claims anonymization, the MCP interface, and retraction,
 agreement half-life, comparable trust and extraction context
-(`tests/test_reconsolidation.py`).
+(`tests/test_reconsolidation.py`), the validation flow and list items
+(`tests/test_validation.py`), scope versions, restore and the usage record
+(`tests/test_versions.py`).
 
 ## Production deployments
 
