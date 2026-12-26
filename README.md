@@ -1,53 +1,53 @@
-# etchmem-server
+# etchmem
 
-**The Knowledge Consolidation Engine for AI agents.**
+**The shared knowledge layer for your AI agents.**
 
-Your agents' daily activity is full of hard-won facts — deals signed, decisions
-made, preferences learned. Saved in transcripts, yes; but as dead text, not as
-knowledge the next task can use as a pattern.
-etchmem turns that stream of raw signals into a clean, typed, versioned
-knowledge base: **one consolidated belief per fact**, with confidence,
-provenance, conflict status, and full version history — queryable at any
-point in time.
+Agents can read your data. To act the way your company does, they also need
+what your people know: the rules, the lessons from what worked and failed, and
+the facts about your products and customers. etchmem keeps that knowledge in
+one place, for all your agents.
 
-**Extend a skill with dynamic data — without rewriting the skill.** Today,
-teaching an agent something new usually means editing its `SKILL.md` by hand:
-rewrite the text, redeploy, repeat. etchmem makes skill knowledge a live layer
-instead. Scope memory to a skill, and the agent recalls matured, consolidated
-beliefs at runtime — the skill's *behavior* grows as new signals arrive, while
-its prompt text stays untouched. The skill file stays the stable contract; the
-knowledge behind it is a dynamic extension, not another rewrite.
+1. **It collects what your company knows.** Send it raw records as plain text:
+   tickets, call notes, corrections, decisions, results. It extracts the
+   statements, resolves who and what they are about, counts independent
+   sources, and keeps **one belief per fact** with its confidence and sources.
+2. **It keeps that knowledge under your control.** New and changed knowledge is
+   validated before agents use it, automatically by default, by a person where
+   you require it. Every change is recorded and can be undone.
+3. **It gives it to every agent.** Over MCP and REST, from any framework. Each
+   agent reads the collections you granted it, and a correction made once
+   reaches all of them.
 
-It's **more advanced than RAG**. RAG retrieves document chunks and leaves your
-agent to guess which of five contradicting versions is true. etchmem
-*consolidates*: it extracts claims, resolves entities, counts corroboration,
-settles or flags conflicts, and maintains the current belief — with an audit
-trail from every answer back to its sources — and does it transparently.
+etchmem sits beside your systems. Prices, stock, orders and customer records
+stay where they are; etchmem holds how to work with them.
 
-|                               | Custom RAG                  | etchmem                              |
+|                               | Search / RAG                | etchmem                              |
 |-------------------------------|-----------------------------|--------------------------------------|
-| Returns                       | document chunks             | consolidated beliefs (memory etches) |
-| Contradicting sources         | all returned, agent guesses | resolved or flagged *contested*      |
-| "Why does the agent think that?" | unanswerable             | narrative + full provenance chain    |
-| Knowledge changes over time   | stale chunks accumulate     | versioned, superseded, time-travel   |
-| Confidence                    | similarity score            | corroboration-based confidence       |
+| Returns                       | document chunks             | consolidated beliefs                 |
+| Contradicting sources         | all returned, agent guesses | settled by your rules, or held for a person |
+| "Why does the agent think that?" | no answer                | narrative and the full chain of sources |
+| Knowledge changes over time   | stale chunks accumulate     | versioned, comparable, restorable    |
+| Confidence                    | similarity score            | built from independent sources and their trust |
 | Duplicate entities            | "Acme" ≠ "ACME Corp"        | one canonical entity                 |
+| Before agents use it          | nothing                     | validated; approval where you require it |
 
-Keep your RAG for document search. Use etchmem for what your system *believes*
-and which patterns it knows.
+Keep your search for documents. Use etchmem for what your agents should know.
 
-Backed by **PostgreSQL + pgvector** (or embedded **DuckDB** with zero setup)
-and a **Pydantic AI** model cascade. One process, one `docker compose up`, a
-REST API **and an MCP interface** (six agent tools at `/v1/mcp`), a built-in
-console, and one key per agent.
+**Headless first.** One process, one `docker compose up`, backed by
+**PostgreSQL + pgvector** (or embedded **DuckDB** with zero setup) and a
+**Pydantic AI** model cascade:
 
-**1.0 Community Edition** adds governance on top of consolidation: kinds of
-knowledge (facts, instructions, experience), collections that decide what each
-agent may read, review of proposed knowledge before agents use it, and a
-console where people train agents by writing instructions directly. See
+- **REST**: every operation ([API](#api)).
+- **MCP**: 27 tools at `/v1/mcp`; it reads everything REST reads
+  ([MCP interface](#mcp-interface)). Connect it to Claude, ChatGPT, Cursor,
+  Codex or your own agents.
+- **A skill** that tells an agent when to use what
+  ([`skills/etchmem/SKILL.md`](skills/etchmem/SKILL.md)).
+- **A web console** for people, at `/ui` ([Console](#console-built-in-ui)).
+
+This is the **1.0 Community Edition**. It is single-user by design: one key
+per agent, no user accounts or roles. See
 [Governed knowledge](#governed-knowledge-10-community-edition).
-
-See [TODO.md](TODO.md) for the product vision and planned capabilities.
 
 ## Pipeline
 
@@ -275,9 +275,9 @@ agents:
 call with that key:
 
 - reads only the agent's collections, on every route (`recall`, `know`,
-  `associate`, `etches`, `values`, `brief`). A subject with nothing visible
+  `associate`, `etches`, `values`, `search`, `brief`). A subject with nothing visible
   does not exist for it;
-- sees approved knowledge only, and of raw signals only its own;
+- sees published knowledge only, and of raw signals only its own;
 - writes only to its own scope under its own writer name, whatever it sends;
 - cannot run operations, review, train or erase (`403`).
 
@@ -426,8 +426,9 @@ stays with the agent, and erasing a subject removes it from this record.
 - Without a configuration folder nothing changes in behaviour. To adopt it,
   move your `ext/` into `config/ext/` and add `collections.yaml` and
   `agents.yaml`.
-- **MCP has six tools now.** `etches`, `values`, `sleep`, `export`, `stats`,
-  `etch_history`, `dossier`, `signal` and `context` are REST-only.
+- **MCP tools changed.** `sleep` and `export` are REST-only. `etch_history` is
+  now `belief_history`. It and `dossier`, `signal`, `context` and `stats` need
+  the admin key or a UI token. See [MCP interface](#mcp-interface).
 - The Beliefs Explorer moved from `/ui` to `/explorer`; `/ui` is the console.
 - `remember` with an admin key still needs `source` and `scope`; with an agent
   key both are taken from the agent.
@@ -529,8 +530,9 @@ pass — the core stays open-vocabulary. Each declared property becomes a plain
 `(entity, property, value)` claim and therefore a plain etch
 (`entity.sales_intent`), flowing through the same corroboration, gate and
 versioning as everything else. Extensions are additive vocabulary only; they
-never override the core triple. Edit or add files, then restart the server to
-pick up changes.
+never override the core triple. Edit or add files in the configuration folder
+and they take effect without a restart (with `ETCHMEM_EXT_DIR` alone, restart
+the server).
 
 ### Label + detail: a short name with the author's full wording
 
@@ -582,7 +584,7 @@ change to that item (see [Validation](#validation-confirms-new-change)).
 
 `current_value` keeps the label(s). The wording is in `details`
 (`[{"value": label, "detail": wording}]`) on recall, `know`, `export`,
-`/history` and the dossier, one entry per label for multi-value properties,
+the belief's history and the dossier, one entry per label for multi-value properties,
 and in the etch's narrative so recall matches on it. With
 `ETCHMEM_DETAIL_DEFAULT=false`, a `detail` the model emits for an undeclared
 property is dropped.
@@ -1188,8 +1190,8 @@ existing clients).
 
 `recall`, `etches`, `values`, `know`, `associate` and `brief` take `collection`
 (and where it applies `kind`) to narrow a read. Agent keys reach `remember`,
-`recall`, `associate`, `entity/.../etches`, `etches`, `values`, `brief`,
-`catalogue`, `changes`, `whoami` and `POST /usage`; everything else needs an
+`recall`, `associate`, `entity/.../etches`, `etches`, `values`, `search`,
+`brief`, `catalogue`, `changes`, `whoami` and `POST /usage`; everything else needs an
 admin key or a UI token.
 
 REST, any language, any agent framework. Interactive docs at
@@ -1330,7 +1332,7 @@ reads skills, or paste its text into the system prompt.
 
 ## Export: your knowledge as training data
 
-`POST /export` (or the `export` MCP tool) dumps every consolidated etch to a
+`POST /export` dumps every consolidated etch to a
 timestamped directory of JSON files — one file per belief, carrying the
 current value, status, confidence, narrative, version and full provenance
 (claim ids + source signal ids). Because etches are already deduplicated,
@@ -1492,15 +1494,29 @@ app/
   entities.py   entity resolution (find-or-create, alias, fuzzy)
   gate.py       deterministic routing gate + resolution policy + confidence
   anonymize.py  claims anonymization: pseudonym labels, prompt blocks, regex scrub
+  consolidate.py values compared by meaning: fold restatements, link contradictions
+  quotes.py     the quote on each belief: newest signal behind its value
+  configstream.py the configuration folder or repository: load, validate, reload
+  access.py     keys: admin, UI token, agent; what each may read and write
+  governance.py validation, drafts, review, retire, training
+  versions.py   scope versions, compare, restore; the usage record
+  report.py     the provenance record of one belief (HTML, JSON, PROV)
   worker.py     Pipeline (batch/extract/fold) + in-process WorkerLoop
   service.py    wires everything; remember/recall/sleep/export/stats/history/forget
   mcp_server.py MCP tools (FastMCP, streamable HTTP; mounted at /v1/mcp and /mcp)
-  main.py       FastAPI app + /v1 routes + API-key guard + MCP mount + worker lifespan
+  main.py       FastAPI app + /v1 routes + key guard + MCP mount + worker lifespan
+  cli.py        validate a configuration folder; print a new key
+  static/       the console and the Beliefs Explorer
+config.example/ a configuration to start from
+skills/etchmem/ the skill for agents
 tests/
   test_integration.py    offline end-to-end (fake embedder + stub agents)
-  test_anonymization.py  pseudonym consistency, regex scrub, signal exclusion
+  test_community.py      configuration, agent keys, collections, MCP per key
+  test_validation.py     validation flow, drafts, discards, list items
+  test_versions.py       scope versions, restore, usage record
   test_mcp.py            tool registration, /mcp mount, tool ↔ service parity
   test_gateway_api.py    API key, /v1, signal metadata, scopes, forget
+  ...                    one file per area: trust, erasure, quotes, writers, ...
 ```
 
 ## Tests
@@ -1578,7 +1594,7 @@ does not quietly sit at the default. Renaming a source in the depositor resets i
 
 ### Evidence in the API
 
-`recall`, `know`, `etches`, `export`, the dossier and `/history` return an `evidence`
+`recall`, `know`, `etches`, `export`, the dossier and the belief's history return an `evidence`
 block (and the per-value `values` list) next to `confidence`, with the trust that was declared when the belief was folded:
 
 ```json
