@@ -20,8 +20,9 @@ from app.agents import (                               # noqa: E402
 from app.embeddings import FakeEmbedding               # noqa: E402
 from app.service import MemoryService                  # noqa: E402
 
-EXPECTED_TOOLS = {"remember", "recall", "know", "etches", "sleep", "export", "stats",
-                  "etch_history", "dossier", "associate"}
+AGENT_TOOLS = {"brief", "recall", "know", "associate", "remember", "record", "report_usage",
+               "etches", "values", "search", "catalogue", "changes", "whoami"}
+EXPECTED_TOOLS = AGENT_TOOLS | mcp_server.ADMIN_TOOLS
 
 
 class StubExtractor(ClaimExtractor):
@@ -51,7 +52,13 @@ def _install_service() -> MemoryService:
 
 def test_all_tools_registered():
     names = {t.name for t in mcp_server.mcp._tool_manager.list_tools()}
-    assert EXPECTED_TOOLS <= names
+    # Exactly these: every read, and nothing that changes what is published
+    # or runs an operation. Those are REST-only.
+    assert names == EXPECTED_TOOLS
+    assert len(mcp_server.ADMIN_TOOLS) == 14 and not (AGENT_TOOLS & mcp_server.ADMIN_TOOLS)
+    for forbidden in ("review", "publish", "retire", "train", "restore", "forget", "sleep",
+                      "export", "consolidate"):
+        assert forbidden not in names
 
 
 def test_mcp_mounted_on_fastapi_app():
@@ -59,44 +66,25 @@ def test_mcp_mounted_on_fastapi_app():
 
 
 def test_tools_share_service_with_rest():
-    _install_service()
+    svc = _install_service()
 
     out = mcp_server.remember(data="Acme Corp signed the contract",
                               source="agent-1", scope="sales")
     assert out["stored"] is True and out["status"] == "new"
 
-    tick = asyncio.run(mcp_server.sleep())
-    assert tick["etches_formed"] == 1
-
-    st = mcp_server.stats()
-    assert st["etches"] == 1 and st["claims"] == 1
+    assert svc.sleep()["etches_formed"] == 1
 
     hits = mcp_server.recall(query="acme contract", top_k=5)
     assert any(h["origin"] == "etch" and h["value"] == "signed" for h in hits)
+    assert next(h for h in hits if h["origin"] == "etch")["kind"] == "fact"
 
-    etch_id = next(h["id"] for h in hits if h["origin"] == "etch")
-    hist = mcp_server.etch_history(etch_id)
-    assert [v["version"] for v in hist["versions"]] == [1]
-
-    dos = mcp_server.dossier(etch_id)
-    assert dos["etch"]["id"] == etch_id and dos["claims"] and dos["signals"]
-    assert "error" in mcp_server.dossier("nope::nothing")
+    facts = mcp_server.know("Acme Corp")
+    assert [e["current_value"] for e in facts["etches"]] == ["signed"]
+    assert "error" in mcp_server.know("nobody at all")
 
     out = mcp_server.remember(data="epoch as a number", source="agent-1", scope="sales",
                               occurred_at=1_792_000_000.0)
     assert out["occurred_at_declared"] is True
 
-    exp = mcp_server.export()
-    assert exp["count"] == 1 and os.path.isdir(exp["export_dir"])
-
-
-def test_mcp_sleep_runs_the_pipeline_off_the_event_loop():
-    """The pipeline makes blocking LLM calls; on the server's loop they fail ("this event loop
-    is already running") and the server stalls until the tick ends."""
-    import inspect
-
-    from app import mcp_server
-
-    fn = getattr(mcp_server.sleep, "fn", mcp_server.sleep)
-    assert inspect.iscoroutinefunction(fn)
-    assert "to_thread" in inspect.getsource(fn)
+    # Without an agent key there is nothing to pin a deposit to: say so.
+    assert mcp_server.remember(data="no scope given")["status"] == "refused"

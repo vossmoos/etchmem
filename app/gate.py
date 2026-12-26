@@ -128,7 +128,8 @@ def trust_is_comparable(newer: float, older: float) -> bool:
 
 def route_and_resolve(prop: str, claims: list[Claim], *,
                       trust: dict[str, float] | None = None,
-                      signal_sources: dict[str, str] | None = None) -> GateDecision:
+                      signal_sources: dict[str, str] | None = None,
+                      multi: bool | None = None) -> GateDecision:
     """Route one (entity, property) fold.
 
     `trust`          source → 0..1 (ext `sources:` block, env override on top).
@@ -147,6 +148,9 @@ def route_and_resolve(prop: str, claims: list[Claim], *,
     """
     trust = settings.source_trust if trust is None else trust
     signal_sources = signal_sources or {}
+    # `multi=False` folds one item of a list: its contents compete like the
+    # values of a single-valued property.
+    multi = (prop in settings.multi_value_set) if multi is None else multi
     asserted = [c for c in claims if c.polarity == "asserted"]
     if not asserted:
         return GateDecision(ROUTE_POLICY, "unknown", "settled", 0.1, "no_assertion")
@@ -208,7 +212,7 @@ def route_and_resolve(prop: str, claims: list[Claim], *,
     # ── Everything retracted: keep the last value, at retraction weight ────
     if not active:
         latest = max(by_value.values(), key=lambda g: g["event_time"])
-        if prop in settings.multi_value_set:
+        if multi:
             groups = list(by_value.values())
             value = ", ".join(sorted(g["value"] for g in groups))
         else:
@@ -217,7 +221,7 @@ def route_and_resolve(prop: str, claims: list[Claim], *,
         return decide(ROUTE_POLICY, value, "settled", conf, "retracted", ev)
 
     # ── Multi-valued property → union of active values, never a conflict ───
-    if prop in settings.multi_value_set:
+    if multi:
         groups = list(active.values())
         conf, ev = judge(groups, 1.0, total=1.0)
         return decide(ROUTE_POLICY, ", ".join(sorted(g["value"] for g in groups)),

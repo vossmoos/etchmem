@@ -6,6 +6,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /srv
 
+# git: only used when the configuration comes from a repository (ETCHMEM_CONFIG_REPO).
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install dependencies first (better layer caching).
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -18,8 +22,13 @@ RUN pip install --no-cache-dir -r requirements-local.txt
 
 COPY app ./app
 
-# Declarative extension vocabulary (ext/*.yaml). Baked in by default; mount a
-# volume over /srv/ext (or set ETCHMEM_EXT_DIR) to edit without rebuilding.
+# Configuration (vocabulary, collections, agents) is NOT part of the image:
+# mount a folder at /config, or set ETCHMEM_CONFIG_REPO to pull it from Git.
+# It is re-read when it changes; see config.example/.
+ENV ETCHMEM_CONFIG_DIR=/config
+
+# Fallback for deployments from before 0.6 that have no /config: the example
+# vocabulary baked into the image, as it was.
 COPY ext ./ext
 ENV ETCHMEM_EXT_DIR=/srv/ext
 

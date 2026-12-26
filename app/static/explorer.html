@@ -5,27 +5,30 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Etchmem Beliefs Explorer</title>
 <style>
+  /* Colours and type follow etchmem.io and the console. */
   :root {
-    --ink: #10203a;
-    --body: #2c3e50;
-    --muted: #6b7a90;
-    --faint: #9aa7b8;
-    --line: #dde4ec;
-    --line-soft: #edf1f6;
-    --accent: #1c3d6e;
-    --accent-soft: #eef3fa;
-    --settled: #1d6f42;
-    --settled-bg: #e9f5ee;
-    --contested: #9a5b00;
-    --contested-bg: #fdf3e3;
-    --signal: #5b6b7f;
-    --signal-bg: #eff2f6;
-    --paper: #ffffff;
+    --ink: #1a2e44;
+    --body: #243447;
+    --muted: #5a6d7e;
+    --faint: #94a0aa;
+    --line: #e2d9cc;
+    --line-soft: #efe6da;
+    --accent: #9a5632;
+    --accent-soft: #f6e6da;
+    --settled: #3f5941;
+    --settled-bg: #e4ede2;
+    --contested: #8a5a12;
+    --contested-bg: #f8ecd4;
+    --signal: #4a5d6f;
+    --signal-bg: #ece5da;
+    --paper: #fffaf4;
+    --font-display: "Bricolage Grotesque", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+    --font-body: "Source Sans 3", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html { background: #f4f6f9; }
+  html { background: #f7f1e9; }
   body {
-    font-family: "Helvetica Neue", Helvetica, Arial, "Segoe UI", sans-serif;
+    font-family: var(--font-body);
     color: var(--body);
     font-size: 14px;
     line-height: 1.55;
@@ -64,7 +67,7 @@
   input[type=text], select {
     font: inherit; color: var(--ink);
     border: 1px solid var(--line); border-radius: 3px;
-    padding: 9px 12px; background: #fff; width: 100%;
+    padding: 9px 12px; background: var(--paper); width: 100%;
     outline: none;
   }
   input[type=text]:focus, select:focus { border-color: var(--accent); }
@@ -73,11 +76,11 @@
   .btn {
     font: inherit; font-weight: 600; cursor: pointer;
     border: 1px solid var(--accent); border-radius: 3px;
-    background: var(--accent); color: #fff; padding: 9px 20px;
+    background: var(--accent); color: var(--paper); padding: 9px 20px;
     letter-spacing: .02em; white-space: nowrap;
   }
-  .btn:hover { background: #16325c; }
-  .btn.ghost { background: #fff; color: var(--accent); }
+  .btn:hover { background: #7f4527; }
+  .btn.ghost { background: var(--paper); color: var(--accent); }
   .btn.ghost:hover { background: var(--accent-soft); }
   .btn:disabled { opacity: .5; cursor: default; }
 
@@ -99,10 +102,10 @@
     font-family: inherit;
   }
   .cal-day:hover { background: var(--accent-soft); }
-  .cal-day.other { color: #c4ccd6; }
+  .cal-day.other { color: #c9c0b3; }
   .cal-day.today { font-weight: 700; color: var(--accent); }
-  .cal-day.sel { background: var(--accent); color: #fff; font-weight: 600; }
-  .cal-day.future { color: #d5dbe3; cursor: default; }
+  .cal-day.sel { background: var(--accent); color: var(--paper); font-weight: 600; }
+  .cal-day.future { color: #d8d0c4; cursor: default; }
   .cal-day.future:hover { background: none; }
   .cal-foot { margin-top: 8px; text-align: center; }
   .cal-foot button { background: none; border: none; color: var(--accent);
@@ -113,7 +116,7 @@
   .report { padding-top: 30px; }
   .report-kicker { font-size: 10px; text-transform: uppercase; letter-spacing: .22em;
                    color: var(--accent); font-weight: 700; margin-bottom: 6px; }
-  h1.report-title { font-size: 24px; font-weight: 700; color: var(--ink);
+  h1.report-title { font-family: var(--font-display); font-size: 24px; font-weight: 700; color: var(--ink);
                     letter-spacing: -.01em; margin-bottom: 18px; }
   .meta-grid {
     display: grid; grid-template-columns: repeat(4, auto); gap: 6px 40px;
@@ -192,7 +195,7 @@
   .tl-item::before {
     content: ""; position: absolute; left: -6px; top: 3px;
     width: 10px; height: 10px; border-radius: 50%;
-    background: #fff; border: 2.5px solid var(--accent);
+    background: var(--paper); border: 2.5px solid var(--accent);
   }
   .tl-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
   .tl-version { font-weight: 700; color: var(--ink); font-size: 13px; }
@@ -209,7 +212,7 @@
 
   .notice { padding: 26px; text-align: center; color: var(--muted);
             border: 1px dashed var(--line); border-radius: 3px; font-size: 13px; }
-  .notice.error { color: #a02020; border-color: #e5b8b8; background: #fdf6f6; }
+  .notice.error { color: #a3301e; border-color: #e6bcb0; background: #f8e2da; }
   .mono { font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 11px; }
 
   .report-foot { margin-top: 44px; padding-top: 12px;

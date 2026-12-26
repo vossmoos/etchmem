@@ -38,8 +38,14 @@ and which patterns it knows.
 
 Backed by **PostgreSQL + pgvector** (or embedded **DuckDB** with zero setup)
 and a **Pydantic AI** model cascade. One process, one `docker compose up`, a
-REST API **and an MCP interface** (same operations as tools at `/v1/mcp`),
-optionally behind an API key.
+REST API **and an MCP interface** (six agent tools at `/v1/mcp`), a built-in
+console, and one key per agent.
+
+**1.0 Community Edition** adds governance on top of consolidation: kinds of
+knowledge (facts, instructions, experience), collections that decide what each
+agent may read, review of proposed knowledge before agents use it, and a
+console where people train agents by writing instructions directly. See
+[Governed knowledge](#governed-knowledge-10-community-edition).
 
 See [TODO.md](TODO.md) for the product vision and planned capabilities.
 
@@ -117,13 +123,322 @@ Each model is a Pydantic-AI model string, swapped via one env var
 what a record is about, whether it states a fact, whether two wordings are the
 same fact — is a model's; the code only counts and compares identities.
 
+## Governed knowledge (1.0 Community Edition)
+
+### Configuration is a separate stream
+
+Vocabulary, collections and agents live in one folder **outside the etchmem
+image**. You change that folder (or the Git repository behind it), never
+etchmem itself:
+
+```
+config/
+  ext/*.yaml          vocabulary: properties with their kind, subject types, sources
+  collections.yaml    saved views over the knowledge
+  agents.yaml         which agent reads which collections, and where it writes
+  review.yaml         optional: who validates new and changed knowledge
+```
+
+- **Default: a folder.** `ETCHMEM_CONFIG_DIR` (default `./config`, `/config`
+  in the image). Start from [`config.example/`](config.example/).
+- **Option: a Git repository.** Set `ETCHMEM_CONFIG_REPO` (plus `_REF`,
+  `_REPO_PATH`, `_TOKEN` for a private one). etchmem clones it and pulls every
+  `ETCHMEM_CONFIG_SYNC_SECONDS`.
+- A changed file takes effect **without a restart**.
+- A change is validated **as a whole**. If anything is wrong, all of it is
+  refused, the last good configuration stays in force, and `/health`, the
+  console and the activity log say why.
+- `python -m app.cli validate ./config` runs the same check; use it in the
+  configuration repository's CI.
+- `/health` reports the version in force (the Git commit, or a hash of the files).
+
+Without a configuration folder etchmem behaves as before 0.6: it reads
+`ETCHMEM_EXT_DIR`, has no agents, and the admin key is the only key.
+
+### Kinds: facts, instructions, experience
+
+Every property has a kind, set in `ext/*.yaml`:
+
+```yaml
+properties:
+  - name: messaging_rule
+    kind: instruction          # what agents must do
+    description: A rule for how outreach messages are written.
+  - name: worked_pattern
+    kind: experience           # what worked or failed
+    auto_min_signals: 2        # used once two signals state it
+  - name: pricing_model        # kind: fact is the default
+```
+
+| Kind | Meaning | Default `review` |
+|------|---------|------------------|
+| `fact` | What is true about a subject. | `auto` |
+| `instruction` | What agents must do. | `required`, unless a maintainer wrote it. |
+| `experience` | What worked or failed. | `auto`; raise the bar with `auto_min_sources` / `auto_min_signals`. |
+
+`instruction` and `experience` properties are lists, compare items by meaning
+and keep the full wording (`multi`, `match: meaning`, `detail`).
+`stale_after_days` lists a belief in the inbox when nothing confirmed it for
+that long. Kinds add a dimension; the one shared memory stays.
+
+### Two shapes of belief
+
+| Shape | Form | Declared |
+|-------|------|----------|
+| single | `Subject.property = value` | the default |
+| list | `Subject.property = [belief, belief, ...]` | `multi: true` |
+
+An item of a list is a belief of its own: a **name** (its identity in the
+list), a **content** (the wording behind the name; the name itself when nothing
+more was said), and its own evidence, confidence and history. Its id is
+readable: `company_acme::known_fault::wrong_icp`. `GET /v1/etch/{id}/items`
+lists the items of a list; an item's id works on `history`, `dossier`, `trace`
+and `report`. Reads (`recall`, `know`, `etches`, `brief`) return the list as
+before, with the names in `current_value` and the contents in `details`. Depth
+stops at two levels; an item that needs properties of its own becomes a subject
+linked by a `relation`.
+
+### Validation: confirms, new, change
+
+Every statement is compared with what is **published** for its target (a single
+belief, or the item of a list it names):
+
+| Class | The statement | With `review: auto` | `changes` | `required` |
+|-------|---------------|---------------------|-----------|------------|
+| confirms | states what is published | evidence | evidence | evidence |
+| new | has nothing published to compare with | automatic | automatic | person |
+| change | differs from what is published, or denies it | automatic | person | person |
+
+- **Automatic validation** needs the evidence threshold (`auto_min_sources`,
+  `auto_min_signals`) and, for a change, a verdict: the routing gate (newer and
+  about as trusted, or clearly more trusted), then the conflict model. A change
+  that cannot be settled **stays a draft** and what is published stays as it
+  was (`claims_disputed` on `/sleep`). Only knowledge that disagrees before
+  anything was published is published as `contested`.
+- **A person** publishes or discards a draft. Publishing a change replaces what
+  it competes with: the other value of a single belief, the other content of
+  the same item.
+- **For a list item**, the same name with another content is a change to that
+  item. Naming the item, or repeating its content, confirms it. Two items that
+  contradict each other stay linked for a person; neither is changed.
+- **A discard is remembered**: the value stated again is evidence only. After
+  `reopen_after_signals` new statements (default 3, `0` = never) it is shown to
+  a person again as a draft, with when and why it was discarded.
+- **A discard can be undone**: `GET /v1/inbox?type=discarded` lists what was
+  discarded or retired, newest first. `POST /v1/review/{claim_id}` with
+  `approve` publishes it after all; with `reopen` it goes back to the drafts
+  and waits for a person.
+
+`review` is set on a property in `ext/*.yaml`, or per scope and kind in
+`review.yaml` ([example](config.example/review.yaml)):
+
+```yaml
+defaults: {fact: auto, experience: auto, instruction: required}
+scopes:
+  "support*":
+    fact: changes                 # support may add knowledge, not overwrite it
+    properties: {known_fault: required}
+  policy:
+    "*": required
+    reopen_after_signals: 0
+```
+
+The most specific setting applies: a property within a scope, a kind within a
+scope, the property in the vocabulary, the default for the kind.
+
+### Collections and agents
+
+A collection is a saved view: scopes (with `*`), kinds, properties, subject
+types. Nothing is copied; a belief is in every collection it matches. `all` is
+built in.
+
+```yaml
+# collections.yaml
+collections:
+  outreach-playbook: {scopes: [outreach], kinds: [instruction, experience]}
+  product-facts:     {scopes: [products], kinds: [fact]}
+```
+
+```yaml
+# agents.yaml
+agents:
+  ebdr:                              # special purpose
+    reads: [outreach-playbook, product-facts]
+    writes: {scope: outreach}
+  assistant:                         # general purpose
+    reads: [all]
+    writes: {scope: general}
+```
+
+**Keys are environment variables on etchmem, never in the configuration:**
+`ETCHMEM_AGENT__EBDR__KEY=...` (`python -m app.cli keygen ebdr` prints one). A
+call with that key:
+
+- reads only the agent's collections, on every route (`recall`, `know`,
+  `associate`, `etches`, `values`, `brief`). A subject with nothing visible
+  does not exist for it;
+- sees approved knowledge only, and of raw signals only its own;
+- writes only to its own scope under its own writer name, whatever it sends;
+- cannot run operations, review, train or erase (`403`).
+
+There are no users or groups in this edition: an agent is the unit of access.
+
+### Drafts: what is proposed, what is published
+
+A statement that is not validated yet is held as a **draft** (a candidate).
+Agents do not see it and the belief stays as it was. It shows up in the inbox
+(`GET /v1/inbox`, or the console) with who proposed it, the source text, what is
+in force now, and why it waits (`waiting_for`: `person`, `evidence`, `disputed`
+or `reopened`).
+
+- **Approve** puts it in force at once and replaces what it competes with.
+  **Reject** keeps it out, also when the same thing is stated again in other
+  words, until it is reopened (above).
+- **Retire** takes a value that is in force out of force; its history stays.
+- A belief with no value left in force is `deprecated`: gone from every read,
+  kept for history.
+- Knowledge that was in force before a property started to require review
+  stays in force.
+- The inbox also lists beliefs the gate could not settle, values that
+  contradict each other, and beliefs not confirmed for too long.
+- `record` (passive capture) is weaker than `remember`: a fact supported only
+  by recorded signals waits until `ETCHMEM_RECORD_MIN_SIGNALS` of them state it.
+- `GET /v1/changes?since=...` lists what changed; `GET /v1/activity` who
+  trained, approved, rejected or retired what and which configuration loaded.
+
+### Training: a person writes it
+
+In the console (**Add knowledge**) or with `POST /v1/train`, a person writes an
+instruction for a subject. It is stored exactly as written, without a model,
+is in force at once, and carries the writer `maintainer:<name>`.
+
+```bash
+curl -X POST localhost:8000/v1/train -H "Authorization: Bearer $UI_TOKEN" \
+  -H 'content-type: application/json' -d '{
+    "scope": "outreach", "subject": "Cold outreach", "property": "messaging_rule",
+    "text": "Keep the first message under 60 words, with one question at the end."}'
+```
+
+`"mode": "text"` takes free text instead (notes, a guideline) and lets the
+pipeline file it. Instructions learned from experience and instructions from a
+maintainer end up in the same belief, each marked with its origin.
+
+### brief: the instructions an agent works from
+
+`GET /v1/brief` (MCP tool `brief`) returns **all** instructions the caller may
+use, grouped by subject, as structured items and as text ready for a prompt.
+It is exhaustive, not a search, so a rule cannot be missing because it ranked
+badly. `version` names the version of each scope it was read from
+(`outreach@12`), so an agent can record which knowledge a run was based on;
+`digest` changes exactly when the content of this brief does.
+
+### Versions: the numbered change log of a scope
+
+Knowledge is published or it is a draft, for everyone. There are no releases
+and no version an agent is pinned to. What exists is a **change log**: each
+time the published knowledge of a scope changes, the scope gets its next
+number. A version is a point in that log, nothing anyone creates or names. It
+serves as a reference (`outreach@10`), a point to compare with and a point to
+return to.
+
+- **One step is one version.** A worker run, one published draft, one thing a
+  person wrote, one restore: whatever changes in it is one version, with who
+  published it (`auto` for automatic validation) and, for a person, their note.
+- A draft, a discard and a confirmation publish nothing: no version.
+- `GET /v1/history` lists the current version of every scope;
+  `GET /v1/history?scope=sales` that scope's history.
+- `GET /v1/history/diff?scope=sales&from=8&to=11` lists what differs: beliefs
+  and list items added, changed and retired, each as it stood before and after.
+- `GET /v1/history?scope=sales&since=2026-12-25T00:00` keeps the versions from
+  that time on and returns `base`, the version that was current just before
+  it. A diff from `base` is everything that changed since then; a restore to
+  `base` undoes it.
+- **Restore** publishes earlier content again as the next version
+  (`POST /v1/history/restore` for a scope, `POST /v1/etch/{id}/restore` for one
+  belief or one item). Nothing is rewound and nothing in between is lost. What
+  a person restored holds like anything a person published: the statements it
+  replaces are discarded and can be reopened.
+
+A version names beliefs and their own version numbers, never their text, so
+erasure reaches it: the text lives in each belief's history only.
+
+```bash
+curl "localhost:8000/v1/history/diff?scope=sales&from=8" -H "Authorization: Bearer $KEY"
+curl -X POST localhost:8000/v1/history/restore -H "Authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"scope": "sales", "version": 8, "note": "The March import was wrong."}'
+```
+
+### Usage: which run worked from which knowledge
+
+A run reports the beliefs it relied on and, when it knows, how it ended. The
+version of each scope at that moment is recorded with it.
+
+```bash
+curl -X POST localhost:8000/v1/usage -H "Authorization: Bearer $AGENT_KEY" \
+  -H 'content-type: application/json' -d '{
+    "run_id": "job-1042", "outcome": "failure", "note": "Bounced.",
+    "beliefs": ["company_acme::tier", "company_acme::known_fault::wrong_icp"]}'
+```
+
+- `run_id` is the agent's own id for the task. The same run may report several
+  times: beliefs add up, a later `outcome` replaces. `outcome` is a free word
+  (`success`, `failure`, or your own).
+- A belief id is `id` in `recall` and `know`, `etch_id` or `item_id` in a brief.
+- `GET /v1/brief?run_id=job-1042` records everything the brief handed out as
+  used by that run, without a separate report.
+- `GET /v1/usage` lists runs with what each used; `?etch_id=` narrows to one
+  belief (a list answers for its items, an item for its list) and adds a
+  summary by outcome. A belief the run used in an older version than the one
+  published now is marked `outdated`.
+- MCP tool: `report_usage`.
+
+Only ids, versions, the outcome and the note are stored. The run's own data
+stays with the agent, and erasing a subject removes it from this record.
+
+### Upgrading to validated changes and list items
+
+- The database is migrated in place on start (three columns on beliefs, one on
+  review records). Nothing published is withdrawn.
+- **A change that cannot be settled no longer overwrites a published belief.**
+  Before, such a belief took the best-supported value and was marked
+  `contested`; now the published value stays and the new statement waits as a
+  draft marked `disputed`. Beliefs that are contested today keep their value.
+- **Another wording for a known list item is validated.** Before, the newest
+  wording replaced the old one silently. With `review: auto` the outcome is the
+  same when the newer source is about as trusted; elsewhere it waits.
+- **A rejected or retired value is shown again** after three new statements of
+  it. Set `reopen_after_signals: 0` to keep discards final.
+- **Items of existing lists** get their own row the next time their list is
+  folded; their history starts there. The list's own history is unchanged.
+- `review: changes` and `review.yaml` are new and optional.
+- **`version` of a brief** is now `scope@number` instead of a content hash;
+  the hash is still there as `digest`.
+- **Scope versions start counting now.** History from before this release is
+  in each belief's own versions; a compare reaches back to it.
+- The console's Review page is now **Drafts**; *Approve* and *Reject* are
+  *Publish* and *Discard*. The API keeps `approve` and `reject`.
+
+### Upgrading from 0.5
+
+- The database is migrated in place on start; existing beliefs stay in force.
+- `ETCHMEM_API_KEY` keeps working and is the admin key.
+- Without a configuration folder nothing changes in behaviour. To adopt it,
+  move your `ext/` into `config/ext/` and add `collections.yaml` and
+  `agents.yaml`.
+- **MCP has six tools now.** `etches`, `values`, `sleep`, `export`, `stats`,
+  `etch_history`, `dossier`, `signal` and `context` are REST-only.
+- The Beliefs Explorer moved from `/ui` to `/explorer`; `/ui` is the console.
+- `remember` with an admin key still needs `source` and `scope`; with an agent
+  key both are taken from the agent.
+
 ## Claim extensions (declarative domain vocabulary)
 
 Out of the box the extractor is open-vocabulary: it invents sensible
 snake_case properties as it goes. Extensions let you *steer* it with your
 domain's vocabulary — declaratively, without touching code or the DuckDB
-schema. Drop YAML files into `ext/` (override with `ETCHMEM_EXT_DIR`), one
-domain per file; `ext/sales.yaml` ships as an example:
+schema. Drop YAML files into the configuration folder's `ext/` (without a
+configuration folder: `ETCHMEM_EXT_DIR`), one domain per file; `ext/sales.yaml` ships as an example:
 
 ```yaml
 domain: sales
@@ -259,9 +574,11 @@ properties:
 The extractor then returns a 2-5 word **label** as `value` and the full wording
 as `detail`. The label decides identity: the same label from a second ticket
 is corroboration (confidence rises), not a new claim. The detail is not part of
-the claim hash. When a label is asserted again, the detail with the **latest
-event time** wins, and older wordings stay in the version history. An older
-signal arriving late never overwrites a newer wording.
+the claim hash. When a label of a single belief is asserted again, the detail
+with the **latest event time** wins, and older wordings stay in the version
+history. An older signal arriving late never overwrites a newer wording. For an
+item of a list, another wording is a statement of its own and is validated as a
+change to that item (see [Validation](#validation-confirms-new-change)).
 
 `current_value` keeps the label(s). The wording is in `details`
 (`[{"value": label, "detail": wording}]`) on recall, `know`, `export`,
@@ -706,17 +1023,28 @@ engines run the same SQL (`app/db.py` renders it per engine) and the same test
 suite. There is no automatic copy from DuckDB to Postgres: a new Postgres
 instance starts empty.
 
-## Access: API key
+## Access: keys
 
 ```bash
-ETCHMEM_API_KEY=etm_...            # comma-separate several keys to rotate
+ETCHMEM_API_KEY=etm_...            # admin; comma-separate several keys to rotate
+ETCHMEM_AGENT__EBDR__KEY=etch_...  # one per agent in agents.yaml
+ETCHMEM_UI_TOKEN__ANNA=etch_...    # one per person using the console
 ```
 
-With a key set, every REST and MCP call needs `Authorization: Bearer <key>` or
-`X-API-Key: <key>`; anything else gets `401`. `/health` stays open for probes,
-and the `/ui` page loads and asks for the key once per browser tab. Without a
-key etchmem is open — keep it on localhost, or behind a gateway that is the
-only thing allowed to reach it.
+Every REST and MCP call needs `Authorization: Bearer <key>` or
+`X-API-Key: <key>`; anything else gets `401`.
+
+| Key | Who | May |
+|-----|-----|-----|
+| admin | operations, integrations | everything |
+| UI token | a person | everything; what they do is recorded under their name |
+| agent key | one agent | read its collections, write to its scope |
+
+`GET /v1/whoami` tells a caller what its key is. An admin or a person may add
+`X-Etchmem-As-Agent: <name>` to a read to get exactly what that agent would
+get. `/health` stays open for probes. With no key of any kind set, etchmem is
+open: keep it on localhost, or behind a gateway that is the only thing allowed
+to reach it.
 
 ## Scopes: topics, not permissions
 
@@ -817,7 +1145,7 @@ existing clients).
 
 | Endpoint | Purpose |
 |----------|---------|
-| `POST /remember` | Deposit a raw signal (`source`, `scope`, `extract_mode`, `occurred_at`, `context`, `context_parent`, `source_record_id`, `actor`). |
+| `POST /remember` | Deposit a raw signal (`source`, `scope`, `extract_mode`, `occurred_at`, `context`, `context_parent`, `source_record_id`, `actor`; `capture: record` for passive capture). |
 | `POST /recall` | Semantic recall over beliefs; `scope` takes a list; `as_of` for time-travel; `include_etches: false` for raw signals only. |
 | `POST /sleep` | Run one worker tick now (batch → extract → fold). |
 | `POST /export` | Dump all etches to JSON files. |
@@ -826,41 +1154,154 @@ existing clients).
 | `GET /etches` | **Every** belief matching filters — `scope`, `property`, `entity_type` (repeat or comma-separate), `status`, `min_confidence`; paged with `limit`/`offset`, `total` counts all matches. Writes nothing to disk. |
 | `GET /values` | Single values of `match: meaning` properties: every one matching `scope` / `property` / `entity`, or with `q` the closest in meaning. Evidence and contradictions per value. |
 | `POST /admin/consolidate` | Fold restated values and mark contradicting ones. Dry run by default. |
-| `GET /etch/{id}/history` | Version timeline of one belief. |
+| `GET /etch/{id}/history` | Version timeline of one belief, or of one item of a list. |
+| `GET /etch/{id}/items` | The items of a list, each a belief of its own: content, state, confidence, version, waiting drafts. |
 | `GET /etch/{id}/dossier` | Full provenance: etch + versions + claims + source signals. |
 | `GET /signal/{id}` | What one signal became: status, context, focus, subjects, associations, claims. |
 | `GET /context/{id}` | One conversation: its focus and its signals in order. |
 | `POST /forget` | Erase a subject, source records or signals; returns the erasure report. |
 | `GET /erasures` | Erasure tombstones: id, time, reason, counts. No personal data. |
 | `GET /stats` | Queue depths + counts (signals/claims/entities/etches/contested). |
-| `GET /health` | Liveness + active config (database engine, whether a key is required). Never needs a key. |
-| `GET /ui` | **Etchmem Beliefs Explorer** — built-in report UI. |
+| `GET /brief` | The complete instructions the caller may use, grouped by subject, versioned, also as prompt text. `run_id` records it as used by that run. |
+| `GET /history`, `GET /history?scope=`, `&since=` | The current version of every scope; one scope's history. |
+| `GET /history/diff?scope=&from=&to=` | What differs between two versions of a scope. |
+| `POST /history/restore` | Publish again what a scope said at an earlier version, as its next version. |
+| `POST /etch/{id}/restore` | The same for one belief or one item of a list. |
+| `POST /usage` | A run reports the beliefs it worked from and how it ended. |
+| `GET /usage` | Runs with what each used; by belief, run, agent or outcome. |
+| `GET /whoami` | What the calling key is: admin, person or agent, and what it reads and writes. |
+| `GET /catalogue` | How much is known per collection, scope, kind and property. |
+| `GET /changes?since=` | Belief changes after a point in time. |
+| `GET /inbox` | What waits for a person: drafts, disputed beliefs, contradictions, stale beliefs. `?type=discarded`: what was discarded or retired. |
+| `POST /review/{claim_id}` | Publish (`approve`) or discard (`reject`) one draft; move a discard back to the drafts (`reopen`). |
+| `POST /retire` | Take a value out of force. |
+| `POST /train` | Write knowledge as a maintainer (`direct` or `text`). |
+| `POST /confirm` | Say a belief still holds; it leaves the "not confirmed lately" queue. |
+| `GET /search?q=` | What is known about a topic, grouped by subject: by words and by meaning, with filters (`collection`, `kind`, `scope`, `property`, `entity_type`, `status`, `origin`) and facet counts. |
+| `GET /etch/{id}/trace` | The whole story of one belief as one record: statements (also held and rejected), signals, decisions, versions, a SHA-256 digest. |
+| `GET /etch/{id}/report?format=` | That record as a file: `html` (printable provenance record), `json`, `prov` (W3C PROV-JSON). |
+| `GET /activity` | Who trained, approved, rejected, retired or downloaded a report; which configuration loaded. |
+| `GET /config`, `POST /config/reload` | The configuration in force (read-only); re-read it now. |
+| `GET /health` | Liveness + active config (database engine, configuration version, whether a key is required). Never needs a key. |
+| `GET /ui` | **Console** — search, drafts, changes, usage, agents, configuration, activity. |
+| `GET /explorer` | **Beliefs Explorer** — report UI with time-travel. |
+
+`recall`, `etches`, `values`, `know`, `associate` and `brief` take `collection`
+(and where it applies `kind`) to narrow a read. Agent keys reach `remember`,
+`recall`, `associate`, `entity/.../etches`, `etches`, `values`, `brief`,
+`catalogue`, `changes`, `whoami` and `POST /usage`; everything else needs an
+admin key or a UI token.
 
 REST, any language, any agent framework. Interactive docs at
 `http://localhost:8000/docs`.
 
-## Beliefs Explorer (built-in UI)
+## Console (built-in UI)
 
-A single-page report interface at `http://localhost:8000/ui` — no build step,
-no extra service, served by the same process. Two report types:
+`http://localhost:8000/ui` — no build step, served by the same process. Sign
+in with the admin key or a UI token (`ETCHMEM_UI_TOKEN__<NAME>`); there are no
+accounts.
 
-- **Beliefs report** — search string + as-of date (calendar; default today).
-  Today shows the live view including fresh signals; a past date reconstructs
-  what the system believed then via time-travel recall.
-- **Belief dossier** — click any belief for its full history: version
-  timeline, underlying claims (corroboration, polarity, sources), and the raw
-  source signals. When claims anonymization is on, raw signals are withheld.
+- **Search** — what is known about a topic. One search box (words and
+  meaning) and a kind switch; results as one card per subject. A typed word
+  that names a scope, collection, subject type, property or agent is offered
+  as a filter (`Tab` takes it), set filters show as removable chips, and
+  *Filter* lists them all, including *see what one agent sees*. Click a belief
+  to open its panel. `/` focuses the search from
+  anywhere.
+- **Drafts** — knowledge that is not published yet. Each draft says whether
+  it is new or a change to what is published, and why it waits (needs a
+  decision, disputed change, stated again after a discard, waits for
+  evidence). The draft and what is published stand side by side, a change is
+  shown word by word, with the source text. Publish, discard with a reason, or
+  edit and publish; `J`/`K` move, `P` publishes, `D` discards, `E` edits. The
+  queue is grouped by subject and filters by type, reason, source and text; a
+  whole subject, or everything the filters show, is decided in one action. The
+  same page lists disputed beliefs and contradictions (keep one) and beliefs
+  not confirmed lately (still valid, or retire). **Discarded** keeps what was
+  discarded or retired, with when and why: publish it after all, edit and
+  publish, or move it back to the drafts (`B`).
+- **Changes** — per scope, every change to what is published, with how it
+  came about and what it added, changed and retired. Set a date and time (or
+  *Today*, *Yesterday*, *7 days*) to get everything that changed since then as
+  one list, and undo all of it in one step. A single change is compared with
+  the state before it or with the current one, belief by belief; *Restore*
+  publishes that state again. The number of a change is the scope version
+  agents quote (`outreach@10`).
+- **Usage** — runs with their outcome, the version of the knowledge they read,
+  and the beliefs they used; a belief that changed since is marked.
+- **Add knowledge** (on Search) — a person writes any property of any subject
+  in any scope: one item as written, or free text for etchmem to file. *Edit*
+  on a belief replaces one value. In force at once, under the writer's name.
+- **The belief panel** — opened from anywhere a belief is named; one place for
+  a belief's whole story: overview (values with *Edit* and *Retire*, evidence,
+  the record's digest), timeline, every statement (also drafts and discarded
+  ones), versions (each can be restored), the runs that used it, and source
+  texts. A list shows its items, each with its state and waiting drafts; an
+  item opens as a belief of its own. *Download report* gives a printable
+  provenance record (save it as PDF), the same record as JSON, or W3C
+  PROV-JSON.
+- The navigation lists collections of the configuration as shortcuts (the
+  six used most recently or largest; *All collections* is a searchable list), and
+  the kind switch shows only the kinds the memory holds: no section of the
+  console is tied to one kind of knowledge.
+- **Agents** — who reads and writes what, whether a key is set, how to connect,
+  and each agent's brief as text.
+  Read-only: permissions are changed in the configuration.
+- **Configuration** — the version in force, where it comes from, why a change
+  was refused, the vocabulary, and how each scope validates. Read-only.
+- **Activity** — who did what.
 
-Export via the browser's *Print / Save as PDF* button (print stylesheet
-included). Disable the UI with `ETCHMEM_UI_ENABLED=false`.
+The provenance record has fixed sections (subject, what is in force, the rule
+it was accepted under, sources, statements, decisions and human oversight,
+versions, source texts, chronology, integrity). No law prescribes one form for
+this; the record is laid out to support record-keeping and traceability duties
+such as EU AI Act Art. 12 and GDPR Art. 5(2) and the documentation practices of
+the NIST AI RMF. It is a technical record, not a certificate of compliance.
+
+The **Beliefs Explorer** report page (search with an as-of date, belief
+dossier, print to PDF) is at `/explorer`. Disable both with
+`ETCHMEM_UI_ENABLED=false`.
 
 ## MCP interface
 
-The same operations are exposed as **MCP tools** — `remember`, `recall`,
-`know`, `etches`, `values`, `associate`, `sleep`, `export`, `stats`, `etch_history`, `dossier`, `signal`, `context` — over streamable HTTP at
-`http://localhost:8000/v1/mcp` (also `/mcp`; stateless, JSON responses). One
-process serves both protocols, so Claude Code / Claude Desktop / any MCP client
-can use etchmem as a memory backend directly:
+Over streamable HTTP at `http://localhost:8000/v1/mcp` (also `/mcp`;
+stateless, JSON responses). MCP reads everything REST reads; it changes
+nothing that is published.
+
+**For a task** (every key):
+
+| Tool | For |
+|------|-----|
+| `brief` | The complete instructions that apply to the agent. Load at task start. |
+| `recall` | Search knowledge by wording; `as_of` for time-travel. |
+| `know` | Every belief about one subject. |
+| `associate` | Beliefs for a phrase, their subjects, and what those connect to. |
+| `remember` | Deposit something worth keeping. |
+| `record` | Deposit what happened (passive capture), for later consolidation. |
+| `report_usage` | Say which beliefs a task worked from and how it ended. |
+
+**More reads** (every key, narrowed to what the key may see):
+
+| Tool | For |
+|------|-----|
+| `etches` | Every belief matching filters, across subjects; paged. |
+| `values` | Values of properties compared by meaning, or the closest to a text. |
+| `search` | What is known about a topic, grouped by subject. |
+| `catalogue` | How much is known per collection, scope, kind and property. |
+| `changes` | Belief changes after a point in time. |
+| `whoami` | What the calling key is and what it reads and writes. |
+
+**Admin reads** (the admin key or a UI token; an agent key is refused and does
+not see them listed):
+
+| Tool | For |
+|------|-----|
+| `items`, `belief_history`, `dossier`, `trace` | One belief: its list items, versions, sources, whole record. |
+| `signal`, `context` | What a deposited signal became; one conversation. |
+| `drafts` | What waits for a person; `type="discarded"` for what was discarded. |
+| `usage` | Runs with the beliefs they used and how they ended. |
+| `scope_history`, `scope_diff` | The change log of a scope; what differs between two versions. |
+| `activity`, `config`, `erasures`, `stats` | Operations, read-only. |
 
 ```json
 {
@@ -868,13 +1309,24 @@ can use etchmem as a memory backend directly:
     "etchmem": {
       "type": "http",
       "url": "http://localhost:8000/v1/mcp",
-      "headers": { "Authorization": "Bearer etm_..." }
+      "headers": { "Authorization": "Bearer <the agent's key>" }
     }
   }
 }
 ```
 
-Drop `headers` when no `ETCHMEM_API_KEY` is set. There is no `forget` tool.
+What the tools return is decided by the key: the agent's collections, published
+knowledge only; its deposits go to its own scope. Whatever changes knowledge or
+runs an operation (publish, discard, retire, train, restore, sleep, export,
+erasure) is REST-only on purpose: an agent cannot approve its own knowledge.
+
+### A skill for agents
+
+[`skills/etchmem/SKILL.md`](skills/etchmem/SKILL.md) tells an agent in which
+order to use the tools during a task: `brief` at the start, `know` / `recall` /
+`associate` / `values` before acting, `remember` what it learned,
+`report_usage` at the end, and what not to deposit. Install it where your agent
+reads skills, or paste its text into the system prompt.
 
 ## Export: your knowledge as training data
 
@@ -933,8 +1385,12 @@ curl -X POST localhost:8000/recall -H 'content-type: application/json' \
 
 ```bash
 cp .env.example .env          # add your OPENAI_API_KEY (and an ETCHMEM_API_KEY)
+cp -r config.example config   # your vocabulary, collections and agents
 docker compose up --build
 ```
+
+The `config` folder is mounted read-only at `/config`; edit it and etchmem
+picks the change up. Open `http://localhost:8000/ui` for the console.
 
 The compose file runs PostgreSQL with pgvector next to etchmem; its data
 persists in the `etchmem-postgres` volume, exports in `etchmem-data`. To run
@@ -956,8 +1412,14 @@ Via environment / `.env` (see `.env.example`). Highlights:
 
 - `ETCHMEM_DATABASE_URL` — PostgreSQL + pgvector; empty = DuckDB files in
   `ETCHMEM_DATA_DIR`. `ETCHMEM_DATABASE_SCHEMA` — this instance's schema.
-- `ETCHMEM_API_KEY` — require a key on every REST and MCP call (comma-separated
-  for rotation). Empty = open.
+- `ETCHMEM_API_KEY` — the admin key (comma-separated for rotation).
+  `ETCHMEM_AGENT__<NAME>__KEY` — one per agent. `ETCHMEM_UI_TOKEN__<NAME>` —
+  one per person using the console. None set = open.
+- `ETCHMEM_CONFIG_DIR` — configuration folder (default `./config`).
+  `ETCHMEM_CONFIG_REPO`, `_REF`, `_REPO_PATH`, `_TOKEN`, `_SYNC_SECONDS` — take
+  it from a Git repository instead.
+- `ETCHMEM_RECORD_MIN_SIGNALS` — signals needed before a fact that was only
+  recorded is used (default 2).
 
 - `ETCHMEM_CLAIM_MODEL` / `ETCHMEM_ETCH_MODEL` — cascade model strings.
 - `ETCHMEM_RELAX_CHAT_METADATA` (false) — for an OpenAI-compatible gateway whose
@@ -1057,7 +1519,9 @@ Covered: entity-boundary (no contamination), corroboration raising confidence,
 recency supersession + versioning, genuine conflict → contested (LLM invoked),
 time-travel recall, claims anonymization, the MCP interface, and retraction,
 agreement half-life, comparable trust and extraction context
-(`tests/test_reconsolidation.py`).
+(`tests/test_reconsolidation.py`), the validation flow and list items
+(`tests/test_validation.py`), scope versions, restore and the usage record
+(`tests/test_versions.py`).
 
 ## Production deployments
 

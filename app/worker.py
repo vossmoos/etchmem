@@ -20,6 +20,7 @@ import logging
 import random
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -35,9 +36,12 @@ from app.gate import ROUTE_CONTESTED, route_and_resolve, select_details
 from app.hashing import claim_hash
 from app.stores import (
     C_NEW, C_CONSOLIDATED, S_BATCHED, S_EXTRACTED, S_NEW,
-    Claim, Etch, Stores, pair_sig, value_id,
+    Claim, Etch, Stores, content_key, item_id, pair_sig, value_id,
+    E_APPROVED, E_DEPRECATED, NAME_ONLY, R_APPROVED, R_CANDIDATE, R_REJECTED,
+    WAIT_DISPUTED, WAIT_EVIDENCE, WAIT_PERSON, WAIT_REOPENED,
 )
 from app.text import clamp_text, normalize_entity_name, normalize_value, value_wording
+from app.ext import REVIEW_AUTO, REVIEW_REQUIRED
 
 log = logging.getLogger("etchmem.worker")
 
@@ -58,6 +62,10 @@ class TickSummary:
     values_matched: int = 0          # values found by meaning to restate a known one
     claims_not_reinforcing: int = 0  # reinforce-only source, no known value to add to
     reverse_retired: int = 0         # reverse beliefs retired when their fact changed
+    claims_held: int = 0             # values held as drafts instead of being used
+    claims_disputed: int = 0         # changes validation could not settle; what is published stays
+    claims_reopened: int = 0         # discarded values put in front of a person again
+    items_changed: int = 0           # items of lists formed or changed
     # How subjects were identified this tick — see entities.ResolutionStats.
     entities: dict[str, int] = field(default_factory=dict)
 
@@ -125,6 +133,43 @@ def _ago(seconds: float) -> str:
     return f"{int(seconds // 86400)} days earlier"
 
 
+@dataclass
+class _Target:
+    """What one statement is aimed at: a single belief, or one item of a list.
+
+    `published` holds the keys in force now: values for a single belief, content
+    keys for an item. `before` holds the claims the belief was built from."""
+    key: str | None                       # the item's key; None for a single belief
+    claims: list[Claim]
+    exists: bool = False                  # something was published for it
+    published: set[str] = field(default_factory=set)
+    before: set[str] = field(default_factory=set)
+    etch: Etch | None = None
+
+    def key_of(self, c: Claim) -> str:
+        return c.value_norm if self.key is None else content_key(c.value, c.detail)
+
+    def challenges(self, c: Claim) -> bool:
+        """Would this statement change what is published?"""
+        if c.polarity == "asserted":
+            return self.key_of(c) not in self.published
+        if self.key is None:
+            return c.value_norm in self.published          # denies the published value
+        return bool(self.published)                        # denies the item
+
+    def views(self, claims: list[Claim]) -> list[Claim]:
+        """The claims as the gate reads them. For an item the content is the
+        value, and a denial of the item denies every content of it."""
+        if self.key is None:
+            return claims
+        asserted = [replace(c, value=c.detail or c.value, value_norm=self.key_of(c))
+                    for c in claims if c.polarity == "asserted"]
+        keys = {c.value_norm for c in asserted} or {NAME_ONLY}
+        denied = [replace(c, value_norm=k) for c in claims if c.polarity != "asserted"
+                  for k in sorted(keys)]
+        return asserted + denied
+
+
 def _align_labels(result: ExtractionResult, checks, labels) -> ExtractionResult:
     """Use the existing label the verify step named, when it is one that exists for
     that subject and property; otherwise keep the extracted value."""
@@ -144,6 +189,7 @@ class Pipeline:
         extractor: ClaimExtractor,
         resolver: ConflictResolver,
         judge=None,
+        extractor_factory=None,
     ) -> None:
         self._s = stores
         self._embed = embedder
@@ -153,8 +199,40 @@ class Pipeline:
         self._registry = load_extensions()
         self._entities = EntityResolver(stores.right, embedder, self._registry)
         self._judge = judge
+        self._judge_injected = judge is not None
+        self._direct = False          # True while `teach` writes a claim
+        # Rebuilds the extractor when the vocabulary changes (its prompt carries
+        # the declared properties). None = the extractor was given, keep it.
+        self._extractor_factory = extractor_factory
         # One writer at a time: a tick and a consolidation run never interleave.
         self.write_lock = threading.RLock()
+        # Scope versions: beliefs that change in one action are published
+        # together, under the name of whoever published them.
+        stores.right.journal = []
+        self._publisher: tuple[str, str, str | None] = ("auto", "consolidation", None)
+        self._publishing = 0
+
+    def sync_config(self) -> bool:
+        """Take over a changed vocabulary (the configuration stream reloaded).
+        True when something changed."""
+        from app.configstream import stream
+        registry = stream.current().registry
+        if registry is self._registry:
+            return False
+        with self.write_lock:
+            self._registry = registry
+            settings.ext_multi_values = frozenset(registry.multi_properties())
+            self._entities = EntityResolver(self._s.right, self._embed, registry)
+            if not self._judge_injected:
+                self._judge = None
+            if self._extractor_factory is not None:
+                try:
+                    self._extractor = self._extractor_factory()
+                except Exception:
+                    log.exception("could not rebuild the extractor for the new vocabulary")
+        log.info("vocabulary reloaded: %d properties, %d subject types, %d sources",
+                 len(registry.specs), len(registry.entities), len(registry.sources))
+        return True
 
     @property
     def registry(self):
@@ -180,6 +258,7 @@ class Pipeline:
 
     def run_once(self) -> TickSummary:
         summary = TickSummary()
+        self.sync_config()
         with self.write_lock:
             self.batch_pass(summary)
             self.extract_pass(summary)
@@ -612,7 +691,12 @@ class Pipeline:
                 return
             value, detail = known
             value_norm = normalize_value(value)
-        cid = claim_hash(entity.id, ec.property, value_norm, ec.polarity)
+        if (ec.polarity == "asserted" and obj is None
+                and ec.property in settings.multi_value_set):
+            cid, detail = self._item_statement(entity, ec.property, value, value_norm,
+                                               detail, summary)
+        else:
+            cid = claim_hash(entity.id, ec.property, value_norm, ec.polarity)
         claim = Claim(
             id=cid,
             entity_id=entity.id,
@@ -636,6 +720,49 @@ class Pipeline:
         )
         self._s.left.upsert_claim(claim)
         summary.claims_written += 1
+
+    def _item_statement(self, entity, prop: str, value: str, value_norm: str,
+                        detail: str | None, summary) -> tuple[str, str | None]:
+        """Which statement of a list item this is: (claim id, wording to keep).
+
+        An item is named by its label; what it says is its content. The first
+        statement of an item, one that names it only, and one whose content the
+        item already carries (word for word, or by meaning where the property
+        compares by meaning) are evidence for a statement that exists. Another
+        content is a statement of its own, so it can wait as a draft while the
+        published content stays."""
+        base = claim_hash(entity.id, prop, value_norm, "asserted")
+        known = [c for c in self._s.left.claims_for_pair(entity.id, prop)
+                 if c.polarity == "asserted" and c.value_norm == value_norm]
+        if not known:
+            return base, detail
+        key = content_key(value, detail)
+        if key == NAME_ONLY:
+            item = self._s.right.get_etch(item_id(f"{entity.id}::{prop}", value_norm))
+            published = None if item is None else content_key(
+                item.item_name or value, item.details[0]["detail"] if item.details else None)
+            target = (next((c for c in known
+                            if content_key(c.value, c.detail) == published), None)
+                      or next((c for c in known if c.id == base), known[0]))
+            return target.id, None
+        for c in known:
+            if content_key(c.value, c.detail) == key:
+                return c.id, None                    # the wording it has stays
+        worded = [c for c in known if content_key(c.value, c.detail) != NAME_ONLY]
+        if worded and not self._direct and self._registry.matches_by_meaning(prop):
+            verdict = None
+            try:
+                judge = self.value_judge()
+                if judge is not None:
+                    verdict = _with_retry(lambda: judge.same_value(
+                        prop, value_wording(value, detail),
+                        [value_wording(c.value, c.detail) for c in worded]))
+            except Exception:
+                log.exception("content judgement failed; %r is kept as another content", value)
+            if verdict is not None and verdict.match is not None:
+                summary.values_matched += 1
+                return worded[verdict.match].id, None
+        return claim_hash(entity.id, prop, value_norm, "asserted", key), detail
 
     def _known_value(self, entity, ec, value, detail, rep, sources, summary):
         """A `match: meaning` value: the value memory already holds that this one
@@ -665,7 +792,10 @@ class Pipeline:
                     top_k=max(1, settings.value_candidates))
                 if sim >= settings.value_sim]
         verdict = None
-        if near:
+        # Direct training stores what a person wrote without asking a model;
+        # the consolidation job compares it with its neighbours later.
+        direct = self._direct
+        if near and not direct:
             try:
                 judge = self.value_judge()
                 verdict = _with_retry(lambda: judge.same_value(
@@ -695,7 +825,8 @@ class Pipeline:
         right.add_value(entity_id=entity.id, prop=prop, scope=rep.scope, value=value,
                         value_norm=normalize_value(value), text=text, vec=vec)
         link({"id": vid, "text": text})
-        if not near or (verdict is not None and not settings.consolidate_recheck_new):
+        if (not near and not direct) or (
+                verdict is not None and not settings.consolidate_recheck_new):
             # Already compared with its neighbours here: the consolidation job
             # does not judge it again. A failed judgement leaves it for the job,
             # and so does a NEW verdict when consolidate_recheck_new is on.
@@ -722,25 +853,458 @@ class Pipeline:
         with self.write_lock:
             self._fold_pass(summary)
 
+    # ── validation: which statements are in force ────────────────────────────
+
+    def _single_target(self, claims: list[Claim], existing: Etch | None) -> _Target:
+        t = _Target(None, claims, etch=existing)
+        if existing is None or existing.state == E_DEPRECATED:
+            return t
+        t.exists, t.before = True, set(existing.claim_ids)
+        current = normalize_value(existing.current_value or "")
+        retracted = bool(existing.values) and not any(
+            v.get("active", True) for v in existing.values
+            if normalize_value(v.get("value", "")) == current)
+        if retracted:
+            return t
+        t.published = {c.value_norm for c in claims if c.polarity == "asserted"
+                       and current in (c.value_norm, normalize_value(c.value))}
+        if not t.published:
+            # A value no statement carries word for word (a model wrote it):
+            # every statement the belief rests on counts as supporting it.
+            t.published = {c.value_norm for c in claims
+                           if c.polarity == "asserted" and c.id in t.before}
+        return t
+
+    def _item_target(self, key: str, claims: list[Claim], parent: Etch | None,
+                     item: Etch | None) -> _Target:
+        t = _Target(key, claims, etch=item)
+        if item is not None:
+            if item.state == E_DEPRECATED:
+                return t
+            t.exists, t.before = True, set(item.claim_ids)
+            if not item.values or any(v.get("active", True) for v in item.values):
+                content = item.details[0]["detail"] if item.details else None
+                t.published = {content_key(item.item_name or "", content)}
+            return t
+        if parent is None or parent.state == E_DEPRECATED:
+            return t
+        # A list from before items were beliefs: what it holds is published.
+        names = {key} | {normalize_value(c.value) for c in claims}
+        mine = set(parent.claim_ids) & {c.id for c in claims}
+        held = [v for v in parent.values if normalize_value(v.get("value", "")) in names]
+        listed = bool(held) or bool(
+            names & {normalize_value(v) for v in (parent.current_value or "").split(", ")})
+        if not mine and not listed:
+            return t
+        t.exists, t.before = True, mine
+        if held and not any(v.get("active", True) for v in held):
+            return t                                 # retracted
+        wording = next((d.get("detail") for d in parent.details
+                        if normalize_value(d.get("value", "")) in names), None)
+        if wording or listed:
+            t.published = {content_key(claims[0].value, wording)}
+        else:
+            t.published = {t.key_of(c) for c in claims
+                           if c.polarity == "asserted" and c.id in mine}
+        return t
+
+    def _enough(self, c: Claim, policy, recorded: set[str]) -> bool:
+        return (c.id not in recorded and len(set(c.sources)) >= policy.min_sources
+                and len(c.evidence_signal_ids) >= policy.min_signals)
+
+    def _reopens(self, c: Claim, review: dict, policy) -> bool:
+        """Was a discarded value stated often enough since to show it again?"""
+        if policy.reopen_after <= 0 or c.status != C_NEW:
+            return False
+        since = review.get("decided_at") or review.get("created_at") or 0.0
+        fresh = sum(1 for sig in self._s.left.signals_by_ids(c.evidence_signal_ids)
+                    if sig.created_at > since)
+        return fresh >= policy.reopen_after
+
+    def _validate(self, t: _Target, prop: str, entity_name: str, policy, reviews: dict,
+                  recorded: set[str], summary: TickSummary):
+        """The claims one belief (or one item of a list) is built from.
+
+        Each statement is compared with what is published for its target:
+
+          confirms   states what is published             -> evidence, always
+          new        nothing is published for the target  -> automatic, unless
+                                                             `review: required`
+          change     differs from, or denies, what is     -> automatic with
+                     published                               `review: auto`
+
+        Automatic validation needs the evidence threshold and, for a change, a
+        verdict: the gate, then the conflict model. A change nobody could settle
+        stays a draft and what is published stays as it was. A statement a
+        person (or a source that may approve) made is in force. A discarded one
+        stays out, until it was stated often enough since to be shown again.
+
+        Returns the claims in force and, when a change was settled here, the
+        decision it was settled with (so the fold does not ask again).
+        """
+        right = self._s.right
+        base: list[Claim] = []
+        challengers: list[Claim] = []
+
+        def mark(c: Claim, state: str, **kw) -> None:
+            right.set_review(c.id, entity_id=c.entity_id, prop=prop, scope=c.scope,
+                             state=state, **kw)
+
+        def hold(c: Claim, reason: str) -> None:
+            r = reviews.get(c.id)
+            held = r is not None and r["state"] == R_CANDIDATE
+            if not held:
+                summary.claims_held += 1
+            if not held or r.get("reason") != reason:
+                mark(c, R_CANDIDATE, reason=reason)
+
+        def accept(c: Claim) -> None:
+            r = reviews.get(c.id)
+            if r is not None and r["state"] != R_APPROVED:
+                mark(c, R_APPROVED, decided_by="auto")
+            base.append(c)
+
+        for c in t.claims:
+            r = reviews.get(c.id)
+            state = r["state"] if r else None
+            if state == R_REJECTED:
+                if self._reopens(c, r, policy):
+                    # Who discarded it, when and why stays on the draft.
+                    mark(c, R_CANDIDATE, reason=WAIT_REOPENED, note=r.get("note"),
+                         decided_by=r.get("decided_by"), decided_at=r.get("decided_at"))
+                    summary.claims_held += 1
+                    summary.claims_reopened += 1
+                continue
+            if any(self._registry.approves(src) for src in c.sources):
+                accept(c)
+                continue
+            if state == R_APPROVED and r.get("decided_by") != "auto":
+                base.append(c)                       # a person published it
+                continue
+            if state == R_CANDIDATE:
+                reason = r.get("reason") or (
+                    WAIT_PERSON if policy.mode == REVIEW_REQUIRED else WAIT_EVIDENCE)
+                if reason in (WAIT_PERSON, WAIT_REOPENED):
+                    continue                         # only a person moves it
+            established = state == R_APPROVED or (state is None and c.id in t.before)
+            challenge = t.exists and t.challenges(c)
+            if established and not (challenge and c.status == C_NEW):
+                base.append(c)
+                continue
+            # A new statement, a draft to look at again, or a known statement
+            # against what is published that gained evidence.
+            person = policy.mode == REVIEW_REQUIRED or (challenge and policy.mode != REVIEW_AUTO)
+            if person:
+                hold(c, WAIT_PERSON)
+            elif not self._enough(c, policy, recorded):
+                hold(c, WAIT_EVIDENCE)
+            elif challenge:
+                challengers.append(c)
+            else:
+                accept(c)
+
+        if not challengers:
+            return base, None
+        pool = base + challengers
+        decision = route_and_resolve(
+            prop, t.views(pool), trust=self.source_trust(),
+            signal_sources=self._signal_sources(pool),
+            multi=None if t.key is None else False)
+        resolution = None
+        settled = decision.route != ROUTE_CONTESTED
+        if not settled:
+            try:
+                resolution = self._resolver.resolve(entity_name, prop, decision.competing)
+                settled = resolution.status == "settled"
+            except Exception:
+                log.exception("conflict resolution failed; the change to %s · %s stays a draft",
+                              entity_name, prop)
+        if not settled:
+            for c in challengers:
+                hold(c, WAIT_DISPUTED)
+            summary.claims_disputed += len(challengers)
+            return base, None
+        for c in challengers:
+            accept(c)
+        return base, (decision, resolution)
+
+    def _fold_items(self, entity_id: str, prop: str, held: list[Claim], parent: Etch | None,
+                    policy, reviews: dict, recorded: set[str], summary: TickSummary):
+        """Fold a list: every item is a belief of its own.
+
+        Statements are grouped by the item they name. Each item is validated and
+        folded like a single belief whose value is its content, and written as
+        its own row with its own history. Returns the claims in force for the
+        whole list and the wording of each published item.
+        """
+        right = self._s.right
+        parent_id = f"{entity_id}::{prop}"
+        groups: dict[str, list[Claim]] = {}
+        for c in held:
+            groups.setdefault(c.value_norm, []).append(c)
+        in_force: list[Claim] = []
+        details: list[dict] = []
+        trust = self.source_trust()
+        for key, group in groups.items():
+            iid = item_id(parent_id, key)
+            item = right.get_etch(iid)
+            t = self._item_target(key, group, parent, item)
+            claims, pre = self._validate(t, prop, group[0].entity_name, policy, reviews,
+                                         recorded, summary)
+            if not claims:
+                if item is not None and item.state != E_DEPRECATED:
+                    self._deprecate(item)
+                continue
+            entity_name, scope = claims[0].entity_name, claims[0].scope
+            if pre is not None:
+                decision, res = pre
+            else:
+                decision = route_and_resolve(prop, t.views(claims), trust=trust,
+                                             signal_sources=self._signal_sources(claims),
+                                             multi=False)
+                res = None
+                if decision.route == ROUTE_CONTESTED:
+                    res = self._resolver.resolve(entity_name, prop, decision.competing)
+            if res is not None:
+                value, status, confidence = res.current_value, res.status, res.confidence
+                if settings.claims_anonymization:
+                    value = scrub(value)
+            else:
+                value, status, confidence = decision.value, decision.status, decision.confidence
+            asserted = [c for c in claims if c.polarity == "asserted"]
+            if not asserted:                         # only denials are left in force
+                if item is not None and item.state != E_DEPRECATED:
+                    self._deprecate(item)
+                continue
+            wanted = normalize_value(value)
+            winner = next((c for c in asserted
+                           if normalize_value(c.detail or c.value) == wanted), asserted[0])
+            name = winner.value
+            content = value if content_key(name, value) != NAME_ONLY else None
+            retracted = decision.policy == "retracted"
+            label = prop.replace("_", " ")
+            narrative = (f"{entity_name} — {label} — {name}: {content}." if content
+                         else f"{entity_name} — {label}: {name}.")
+            if retracted:
+                narrative += " No longer valid: retracted."
+            item_details = [{"value": name, "detail": content}] if content else []
+            now = time.time()
+            if item is None:
+                version, created_at, changed = 1, now, True
+            else:
+                changed = (item.current_value != (content or name) or item.status != status
+                           or item.state == E_DEPRECATED
+                           or _active(item.values) != _active(decision.values))
+                version = item.version + 1 if changed else item.version
+                created_at = item.created_at
+            right.upsert_etch(Etch(
+                id=iid, entity_id=entity_id, entity_name=entity_name, property=prop,
+                current_value=content or name, status=status, confidence=confidence,
+                narrative=narrative, version=version, scope=scope,
+                source=", ".join(sorted({s for c in claims for s in c.sources})) or None,
+                claim_ids=[c.id for c in claims],
+                source_ids=sorted({sid for c in claims for sid in c.evidence_signal_ids}),
+                created_at=created_at, updated_at=now, details=item_details,
+                evidence=decision.evidence, values=decision.values, state=E_APPROVED,
+                parent_id=parent_id, item_key=key, item_name=name))
+            if changed:
+                event_at = max((c.event_time for c in claims if c.event_time), default=now)
+                right.add_version(iid, version, content or name, status, confidence, narrative,
+                                  [c.id for c in claims if c.status == C_NEW], now, event_at,
+                                  item_details, decision.evidence, decision.values)
+                summary.items_changed += 1
+            in_force.extend(claims)
+            if content and not retracted:
+                details.append({"value": name, "detail": content})
+        for item in right.items_of(parent_id, include_deprecated=False):
+            if item.item_key not in groups:          # merged away or erased
+                self._deprecate(item)
+        details.sort(key=lambda d: d["value"])
+        return in_force, details
+
+    def _recorded_only(self, claims: list[Claim]) -> set[str]:
+        """Claims that rest only on passively recorded signals, and on fewer of
+        them than `record_min_signals`: nobody asked for these to be remembered."""
+        need = settings.record_min_signals
+        if need <= 1:
+            return set()
+        short = [c for c in claims if 0 < len(c.evidence_signal_ids) < need]
+        if not short:
+            return set()
+        signals = {s.id: s for s in self._s.left.signals_by_ids(
+            sorted({sid for c in short for sid in c.evidence_signal_ids}))}
+        out: set[str] = set()
+        for c in short:
+            found = [signals[sid] for sid in c.evidence_signal_ids if sid in signals]
+            if found and all((s.metadata or {}).get("capture") == "record" for s in found):
+                out.add(c.id)
+        return out
+
+    def _deprecate(self, etch: Etch) -> None:
+        """No value of this belief is in force any more. It leaves recall and
+        every read, and keeps its history."""
+        now = time.time()
+        etch.state = E_DEPRECATED
+        etch.embedding = None
+        etch.version += 1
+        etch.updated_at = now
+        etch.values = [{**v, "active": False} for v in etch.values]
+        etch.narrative = (f"{etch.entity_name} — {etch.property.replace('_', ' ')}: "
+                          "no approved value.")
+        self._s.right.upsert_etch(etch)
+        self._s.right.add_version(etch.id, etch.version, etch.current_value, etch.status,
+                                  etch.confidence, etch.narrative, [], now, now,
+                                  etch.details, etch.evidence, etch.values)
+
+    # ── training: a person writes knowledge directly ─────────────────────────
+
+    def teach(self, *, scope: str, subject: str, subject_type: str, prop: str,
+              value: str, detail: str | None, source: str, actor: dict | None = None,
+              polarity: str = "asserted") -> dict:
+        """Write one value as stated, without an extraction model, and fold it.
+
+        The text is kept as a signal (so the belief has a quote and a provenance
+        like any other), the claim goes through the same identity, meaning
+        matching and gate as extracted ones, and `source` decides whether it is
+        in force at once (a maintainer is).
+        """
+        from app.agents import ExtractedClaim
+        from app.hashing import content_hash
+        from app.stores import Signal
+        self.sync_config()
+        with self.write_lock:
+            entity = self._entities.resolve(subject, subject_type, scope)
+            if entity is None:
+                raise ValueError(f"subject type {subject_type!r} is declared `ignore`")
+            now = time.time()
+            text = (detail or value).strip()
+            sig_id = content_hash("\x00".join((source, "train", scope, entity.id, prop, text)))
+            if self._s.right.is_erased(sig_id):
+                raise ValueError("this text was erased before and is refused")
+            self._s.left.add_signal(Signal(
+                id=sig_id, content=text, source=source, scope=scope,
+                metadata={"capture": "train", "property": prop, "label": value},
+                embedding=self._embed.embed_one(text), created_at=now, occurred_at=now,
+                status=S_EXTRACTED, canonical_id=sig_id, actor=dict(actor or {})))
+            rep = self._s.left.get_signal(sig_id)
+            summary = TickSummary()
+            ec = ExtractedClaim(entity_name=subject, entity_type=subject_type, property=prop,
+                                value=value, detail=detail or None, polarity=polarity,
+                                confidence=1.0)
+            self._direct = True
+            try:
+                self._write_claim(ec, entity, rep, [source], [sig_id], now, summary)
+            finally:
+                self._direct = False
+            if self._registry.approves(source):
+                # Said again by someone who may approve: an earlier rejection or
+                # retirement of this very value no longer stands.
+                reviews = self._s.right.reviews_for_pair(entity.id, prop)
+                for c in self._s.left.claims_for_pair(entity.id, prop):
+                    if (c.status == C_NEW and source in c.sources
+                            and reviews.get(c.id, {}).get("state") == R_REJECTED):
+                        self._s.right.set_review(
+                            c.id, entity_id=entity.id, prop=prop, scope=c.scope,
+                            state=R_APPROVED, decided_by=source)
+                for c in self._s.left.claims_for_pair(entity.id, prop):
+                    if c.polarity == "asserted" and sig_id in c.evidence_signal_ids:
+                        supersede(self._s, c, by=source)
+            self._fold_pass(summary)
+        return {"signal_id": sig_id, "entity_id": entity.id, "etch_id": f"{entity.id}::{prop}",
+                "claims_written": summary.claims_written, "held": summary.claims_held}
+
+    @contextmanager
+    def publishing(self, actor: str, action: str, note: str | None = None):
+        """Everything that changes inside is one version of each scope it
+        touches, published by `actor` (a person's name; "auto" for the worker)."""
+        with self.write_lock:
+            previous = self._publisher
+            self._publisher = (actor, action, note)
+            self._publishing += 1
+            try:
+                yield
+            finally:
+                self._publishing -= 1
+                try:
+                    self._flush_versions()
+                finally:
+                    self._publisher = previous
+
+    def _flush_versions(self) -> dict[str, int]:
+        """Turn the beliefs that changed since the last flush into one new
+        version per scope. Returns {scope: version} for what was written."""
+        right = self._s.right
+        if self._publishing or not right.journal:
+            return {}
+        ids = list(dict.fromkeys(right.journal))
+        right.journal.clear()
+        by_scope: dict[str, list[dict]] = {}
+        for eid in ids:
+            e = right.get_etch(eid)
+            if e is None:
+                continue
+            if e.parent_id is None and e.property in settings.multi_value_set:
+                continue                             # a list: its items carry the change
+            by_scope.setdefault(e.scope or "", []).append({
+                "etch_id": eid, "version": e.version,
+                "previous": e.version - 1 if e.version > 1 else None,
+                "out": e.state == E_DEPRECATED})
+        actor, action, note = self._publisher
+        return {scope: right.add_scope_version(scope, actor, action, note, changes)
+                for scope, changes in sorted(by_scope.items())}
+
     def _fold_pass(self, summary: TickSummary) -> None:
+        try:
+            self._fold_pairs(summary)
+        finally:
+            self._flush_versions()
+
+    def _fold_pairs(self, summary: TickSummary) -> None:
         pairs = list(self._s.left.pairs_with_new_claims())
         seen_pairs = set(pairs)
         i = 0
         while i < len(pairs):
             entity_id, prop = pairs[i]
             i += 1
-            claims = self._s.left.claims_for_pair(entity_id, prop)
-            if not claims:
+            held = self._s.left.claims_for_pair(entity_id, prop)
+            if not held:
                 continue
             summary.pairs_folded += 1
+            etch_id = f"{entity_id}::{prop}"
+            existing = self._s.right.get_etch(etch_id)
+            # Only statements in force are folded. The rest wait as drafts (or
+            # were discarded), and what agents read stays as it was.
+            policy = self._registry.review_policy(prop, held[0].scope)
+            reviews = self._s.right.reviews_for_pair(entity_id, prop)
+            recorded = self._recorded_only(held)
+            is_list = prop in settings.multi_value_set
+            pre, item_details = None, []
+            if is_list:
+                claims, item_details = self._fold_items(
+                    entity_id, prop, held, existing, policy, reviews, recorded, summary)
+            else:
+                claims, pre = self._validate(
+                    self._single_target(held, existing), prop, held[0].entity_name,
+                    policy, reviews, recorded, summary)
+            if not claims:
+                self._s.left.set_claims_status([c.id for c in held], C_CONSOLIDATED)
+                if existing is not None and existing.state != E_DEPRECATED:
+                    self._deprecate(existing)
+                    summary.etches_updated += 1
+                continue
             entity_name = claims[0].entity_name
             scope = claims[0].scope
-            decision = route_and_resolve(
-                prop, claims, trust=self.source_trust(),
-                signal_sources=self._signal_sources(claims))
+            res = None
+            if pre is not None:
+                decision, res = pre                 # the change was settled in validation
+            else:
+                decision = route_and_resolve(
+                    prop, claims, trust=self.source_trust(),
+                    signal_sources=self._signal_sources(claims))
 
             if decision.route == ROUTE_CONTESTED:
-                res = self._resolver.resolve(entity_name, prop, decision.competing)
+                if res is None:
+                    res = self._resolver.resolve(entity_name, prop, decision.competing)
                 value, status = res.current_value, res.status
                 confidence, narrative = res.confidence, res.narrative
                 if settings.claims_anonymization:  # safety net over LLM output
@@ -753,7 +1317,7 @@ class Pipeline:
 
             evidence = decision.evidence
             values = decision.values
-            details = select_details(prop, claims, value)
+            details = item_details if is_list else select_details(prop, claims, value)
             if details:
                 # The narrative is what recall embeds and returns, so it carries
                 # the wording, not just the labels.
@@ -762,13 +1326,12 @@ class Pipeline:
             if decision.policy == "retracted":
                 narrative += " No longer valid: retracted."
 
-            etch_id = f"{entity_id}::{prop}"
-            existing = self._s.right.get_etch(etch_id)
             now = time.time()
 
             if existing is None:
                 version, created_at, changed = 1, now, True
             elif (existing.current_value != value or existing.status != status
+                  or existing.state == E_DEPRECATED
                   or existing.details != details
                   or (existing.values and _active(existing.values) != _active(values))):
                 version, created_at, changed = existing.version + 1, existing.created_at, True
@@ -807,7 +1370,7 @@ class Pipeline:
                 else:
                     summary.etches_updated += 1
 
-            self._s.left.set_claims_status([c.id for c in claims], C_CONSOLIDATED)
+            self._s.left.set_claims_status([c.id for c in held], C_CONSOLIDATED)
 
             if (existing is not None and changed and existing.current_value
                     and normalize_value(existing.current_value) != normalize_value(value)
@@ -877,6 +1440,34 @@ class Pipeline:
                 summary.reverse_retired += 1
                 touched.append((other.id, etch.property))
         return touched
+
+
+def supersede(stores: Stores, claim: Claim, *, by: str) -> int:
+    """A person put this statement in force: what it competes with goes out.
+
+    For a single belief those are the other values; for an item of a list, its
+    other contents (other items stand side by side and are untouched). They are
+    discarded as replaced, so the person's decision holds whatever the gate
+    would make of the evidence, and they can be reopened like any discard.
+    Returns the statements replaced."""
+    if claim.polarity != "asserted":
+        return 0
+    is_list = claim.property in settings.multi_value_set
+    reviews = stores.right.reviews_for_pair(claim.entity_id, claim.property)
+    out = []
+    for c in stores.left.claims_for_pair(claim.entity_id, claim.property):
+        if c.id == claim.id or c.polarity != "asserted":
+            continue
+        if is_list != (c.value_norm == claim.value_norm):
+            continue                     # list: same item only; single: other values only
+        if reviews.get(c.id, {}).get("state") in (R_REJECTED, R_CANDIDATE):
+            continue
+        stores.right.set_review(c.id, entity_id=c.entity_id, prop=c.property, scope=c.scope,
+                                state=R_REJECTED, decided_by=by, note="replaced")
+        out.append(c.id)
+    if out:
+        stores.left.set_claims_status(out, C_NEW)
+    return len(out)
 
 
 def _active(values: list[dict]) -> set[tuple[str, bool]]:

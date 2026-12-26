@@ -93,6 +93,25 @@ _IDENT_PUNCT = re.compile(r"[\s_]+")
 MATCH_TEXT = "text"
 MATCH_MEANING = "meaning"
 
+# What sort of knowledge a property holds. Declared, never guessed per signal.
+KIND_FACT = "fact"                # what is true about a subject (the default)
+KIND_INSTRUCTION = "instruction"  # how to act: rules from a maintainer or learned
+KIND_EXPERIENCE = "experience"    # what worked or failed, from outcomes
+KINDS = (KIND_FACT, KIND_INSTRUCTION, KIND_EXPERIENCE)
+
+REVIEW_AUTO = "auto"              # validated automatically
+REVIEW_CHANGES = "changes"        # new knowledge automatically; a change to what is published waits for a person
+REVIEW_REQUIRED = "required"      # everything waits until someone publishes it
+REVIEW_MODES = (REVIEW_AUTO, REVIEW_CHANGES, REVIEW_REQUIRED)
+
+# Statements that must arrive after a discard before the value is put in front
+# of a person again. 0 = a discard is final.
+REOPEN_AFTER_DEFAULT = 3
+
+# A deposit source with this prefix is a person training the memory in the UI:
+# what it states needs no further approval.
+MAINTAINER_PREFIX = "maintainer:"
+
 
 @dataclass(frozen=True)
 class PropSpec:
@@ -123,6 +142,66 @@ class PropSpec:
     label_hint: str = ""
     detail_hint: str = ""
     domain: str = ""
+    # fact | instruction | experience. Decides which collections the property's
+    # beliefs belong to, and (for instruction, experience) its defaults.
+    knowledge: str = KIND_FACT
+    # auto | required. `required`: a new or changed value is held as a proposal
+    # until approved; what agents read stays the approved version.
+    review: str = REVIEW_AUTO
+    # True when the file names `review` itself (else it is the kind's default,
+    # which review.yaml may replace).
+    review_set: bool = False
+    # Signals after a discard that reopen the value as a draft. None = the
+    # default of review.yaml (or the built-in one); 0 = never.
+    reopen_after_signals: int | None = None
+    # With `review: auto`: a value is used once this many independent sources
+    # and this many signals state it. 1 and 1 = at once.
+    auto_min_sources: int = 1
+    auto_min_signals: int = 1
+    # Days after which an unchanged belief is listed for re-review. 0 = never.
+    stale_after_days: float = 0.0
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    mode: str = REVIEW_AUTO
+    min_sources: int = 1
+    min_signals: int = 1
+    reopen_after: int = REOPEN_AFTER_DEFAULT
+
+    @property
+    def gated(self) -> bool:
+        return self.mode != REVIEW_AUTO or self.min_sources > 1 or self.min_signals > 1
+
+
+@dataclass(frozen=True)
+class ScopeReview:
+    """Review settings of the scopes a pattern matches (review.yaml)."""
+    pattern: str
+    kinds: dict[str, str] = field(default_factory=dict)        # kind or "*" -> mode
+    properties: dict[str, str] = field(default_factory=dict)   # property -> mode
+    reopen_after_signals: int | None = None
+
+
+@dataclass(frozen=True)
+class ReviewRules:
+    """review.yaml: how knowledge is validated, per kind and per scope.
+
+    The most specific setting applies: a property within a scope, a kind within
+    a scope, the property in the vocabulary, the default for the kind.
+    """
+    defaults: dict[str, str] = field(default_factory=dict)     # kind -> mode
+    reopen_after_signals: int | None = None
+    scopes: tuple[ScopeReview, ...] = ()
+
+    def scope_rule(self, scope: str | None) -> ScopeReview | None:
+        if not scope:
+            return None
+        import fnmatch
+        for rule in self.scopes:                 # file order; the first match applies
+            if fnmatch.fnmatchcase(scope, rule.pattern):
+                return rule
+        return None
 
 
 @dataclass(frozen=True)
@@ -183,6 +262,8 @@ class SourceSpec:
     domain: str = ""
     # On `match: meaning` properties: add evidence to known values only.
     reinforce_only: bool = False
+    # What this source states counts as approved, also where review is required.
+    approves: bool = False
 
 
 @dataclass
@@ -190,6 +271,7 @@ class ExtRegistry:
     specs: list[PropSpec] = field(default_factory=list)
     entities: list[EntitySpec] = field(default_factory=list)
     sources: list[SourceSpec] = field(default_factory=list)
+    rules: ReviewRules = field(default_factory=ReviewRules)
 
     # ── sources ────────────────────────────────────────────────────────────
 
@@ -388,6 +470,54 @@ class ExtRegistry:
     def reinforce_only(self, source: str | None) -> bool:
         return any(s.name == source and s.reinforce_only for s in self.sources)
 
+    # ── kinds and review ───────────────────────────────────────────────────
+
+    def kind_of(self, property: str) -> str:
+        """fact | instruction | experience. Undeclared properties are facts."""
+        spec = self.by_name.get(property)
+        return spec.knowledge if spec else KIND_FACT
+
+    def properties_of_kind(self, kind: str) -> list[str]:
+        return sorted(s.name for s in self.specs if s.knowledge == kind)
+
+    def review_policy(self, property: str, scope: str | None = None) -> ReviewPolicy:
+        """How a value of this property is validated in this scope."""
+        spec = self.by_name.get(property)
+        kind = spec.knowledge if spec else KIND_FACT
+        rules, rule = self.rules, self.rules.scope_rule(scope)
+        if rule is not None and property in rule.properties:
+            mode = rule.properties[property]
+        elif rule is not None and (kind in rule.kinds or "*" in rule.kinds):
+            mode = rule.kinds.get(kind) or rule.kinds["*"]
+        elif spec is not None and spec.review_set:
+            mode = spec.review
+        elif kind in rules.defaults:
+            mode = rules.defaults[kind]
+        else:
+            mode = spec.review if spec else REVIEW_AUTO
+        if rule is not None and rule.reopen_after_signals is not None:
+            reopen = rule.reopen_after_signals
+        elif spec is not None and spec.reopen_after_signals is not None:
+            reopen = spec.reopen_after_signals
+        elif rules.reopen_after_signals is not None:
+            reopen = rules.reopen_after_signals
+        else:
+            reopen = REOPEN_AFTER_DEFAULT
+        return ReviewPolicy(mode, max(1, spec.auto_min_sources) if spec else 1,
+                            max(1, spec.auto_min_signals) if spec else 1, max(0, reopen))
+
+    def approves(self, source: str | None) -> bool:
+        """May this source put a value in force without review?"""
+        if not source:
+            return False
+        if source.startswith(MAINTAINER_PREFIX):
+            return True
+        return any(s.name == source and s.approves for s in self.sources)
+
+    def stale_after(self, property: str) -> float:
+        spec = self.by_name.get(property)
+        return spec.stale_after_days if spec else 0.0
+
     def has_detail(self, property: str) -> bool:
         """Does this property carry a full-wording `detail` next to its label?"""
         spec = self.by_name.get(property)
@@ -419,15 +549,32 @@ class ExtRegistry:
 def _coerce_spec(raw: dict, domain: str) -> PropSpec:
     vals = raw.get("values")
     ents = raw.get("entity_types")
+    kind = str(raw.get("kind", "property")).strip().lower()
+    knowledge = kind if kind in KINDS else KIND_FACT
+    # instruction and experience hold many values side by side, compared by
+    # meaning, each with its full wording. A key written out in the file wins.
+    preset = knowledge in (KIND_INSTRUCTION, KIND_EXPERIENCE) and not raw.get("relation")
+    match = str(raw.get("match", MATCH_MEANING if preset else "")).strip().lower()
+    review = str(raw.get("review", "") or "").strip().lower()
+    review_set = review in REVIEW_MODES
+    if not review_set:
+        review = REVIEW_REQUIRED if knowledge == KIND_INSTRUCTION else REVIEW_AUTO
+    reopen = raw.get("reopen_after_signals")
     return PropSpec(
         name=str(raw["name"]).strip(),
         description=str(raw.get("description", "")).strip(),
-        kind=str(raw.get("kind", "property")).strip().lower(),
+        kind="property" if kind in KINDS else kind,
+        knowledge=knowledge,
+        review=review,
+        review_set=review_set,
+        reopen_after_signals=None if reopen is None else max(0, _int(reopen, 0)),
+        auto_min_sources=_int(raw.get("auto_min_sources"), 1),
+        auto_min_signals=_int(raw.get("auto_min_signals"), 1),
+        stale_after_days=_float(raw.get("stale_after_days"), 0.0),
         distributive=bool(raw.get("distributive", False)),
-        detail=bool(raw.get("detail", False)),
-        multi=bool(raw.get("multi", False)),
-        match=(MATCH_MEANING if str(raw.get("match", "")).strip().lower() == MATCH_MEANING
-               else MATCH_TEXT),
+        detail=bool(raw.get("detail", preset)),
+        multi=bool(raw.get("multi", preset)),
+        match=MATCH_MEANING if match == MATCH_MEANING else MATCH_TEXT,
         judge_model=str(raw.get("judge_model", "") or "").strip(),
         label_hint=str(raw.get("label_hint", "")).strip(),
         detail_hint=str(raw.get("detail_hint", "")).strip(),
@@ -436,6 +583,20 @@ def _coerce_spec(raw: dict, domain: str) -> PropSpec:
         entity_types=tuple(str(v).strip() for v in ents) if ents else None,
         domain=domain,
     )
+
+
+def _int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
@@ -458,10 +619,11 @@ def _coerce_entity(raw: dict, domain: str) -> EntitySpec:
 def _coerce_source(name: str, raw, domain: str) -> SourceSpec | None:
     """`name: {trust: 0.9, description: ...}` or the short form `name: 0.9`."""
     name = name.strip()
-    reinforce = False
+    reinforce = approves = False
     if isinstance(raw, dict):
         value, desc = raw.get("trust"), str(raw.get("description", "")).strip()
         reinforce = bool(raw.get("reinforce_only", False))
+        approves = bool(raw.get("approves", False))
     else:
         value, desc = raw, ""
     try:
@@ -471,18 +633,36 @@ def _coerce_source(name: str, raw, domain: str) -> SourceSpec | None:
     if not name or not 0.0 <= trust <= 1.0:
         return None
     return SourceSpec(name=name, trust=trust, description=desc, domain=domain,
-                      reinforce_only=reinforce)
+                      reinforce_only=reinforce, approves=approves)
 
 
 def load_extensions(path: str | None = None) -> ExtRegistry:
-    """Read every *.yaml / *.yml in `path` into a registry. Last file wins on
-    duplicate property / entity-type names. Missing folder → empty registry."""
-    if path is None:
-        from app.config import settings
-        path = settings.ext_dir
+    """The vocabulary in force. Without `path`: the one the configuration stream
+    holds (`<config_dir>/ext`, or ETCHMEM_EXT_DIR when there is no config
+    folder), re-read only when a file changed. With `path`: that folder, read now."""
     from app.config import settings as _settings
+    if path is None:
+        from app.configstream import stream
+        reg = stream.current().registry
+    else:
+        reg = read_extensions(path)
+    # The gate reads multi-valued properties from settings: declared ones join
+    # those named in ETCHMEM_MULTI_VALUE_PROPERTIES.
+    _settings.ext_multi_values = frozenset(reg.multi_properties())
+    return reg
+
+
+def read_extensions(path: str | None, problems: list[str] | None = None) -> ExtRegistry:
+    """Read every *.yaml / *.yml in `path` into a registry. Last file wins on
+    duplicate property / entity-type names. Missing folder → empty registry.
+
+    Entries that cannot be used are skipped; when `problems` is given, each one
+    is described there, so a configuration check can refuse the change."""
+    def bad(msg: str) -> None:
+        if problems is not None:
+            problems.append(msg)
+
     if not path or not os.path.isdir(path):
-        _settings.ext_multi_values = frozenset()
         return ExtRegistry([], [], [])
 
     props: dict[str, PropSpec] = {}
@@ -490,25 +670,49 @@ def load_extensions(path: str | None = None) -> ExtRegistry:
     srcs: dict[str, SourceSpec] = {}
     for fp in sorted(glob.glob(os.path.join(path, "*.yml"))
                      + glob.glob(os.path.join(path, "*.yaml"))):
-        with open(fp, "r", encoding="utf-8") as f:
-            doc = yaml.safe_load(f) or {}
-        domain = str(doc.get("domain") or os.path.splitext(os.path.basename(fp))[0])
+        name = os.path.basename(fp)
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                doc = yaml.safe_load(f) or {}
+        except (yaml.YAMLError, OSError) as exc:
+            if problems is None:
+                raise
+            bad(f"ext/{name}: cannot be read: {str(exc).splitlines()[0]}")
+            continue
+        if not isinstance(doc, dict):
+            bad(f"ext/{name}: must be a mapping with `properties`, `entities` or `sources`")
+            continue
+        domain = str(doc.get("domain") or os.path.splitext(name)[0])
         for raw in doc.get("properties") or []:
             if not isinstance(raw, dict) or not raw.get("name"):
+                bad(f"ext/{name}: a property without a `name`")
                 continue
+            kind = str(raw.get("kind", "property")).strip().lower()
+            if kind not in (*KINDS, "property", "attribute"):
+                bad(f"ext/{name}: property {raw['name']}: unknown kind {kind!r} "
+                    f"(use {', '.join(KINDS)})")
+            review = str(raw.get("review", "") or "").strip().lower()
+            if review and review not in REVIEW_MODES:
+                bad(f"ext/{name}: property {raw['name']}: review must be auto, changes "
+                    "or required")
             spec = _coerce_spec(raw, domain)
             props[spec.name] = spec
         for raw in doc.get("entities") or []:
             if not isinstance(raw, dict) or not raw.get("type"):
+                bad(f"ext/{name}: an entity without a `type`")
                 continue
             espec = _coerce_entity(raw, domain)
+            if espec.identifier_pattern and espec.regex is None:
+                bad(f"ext/{name}: entity {espec.type}: identifier_pattern is not a valid regex")
             ents[espec.type] = espec
-        for name, raw in (doc.get("sources") or {}).items():
-            sspec = _coerce_source(str(name), raw, domain)
-            if sspec is not None:
-                srcs[sspec.name] = sspec
-    reg = ExtRegistry(list(props.values()), list(ents.values()), list(srcs.values()))
-    # The gate reads multi-valued properties from settings: declared ones join
-    # those named in ETCHMEM_MULTI_VALUE_PROPERTIES.
-    _settings.ext_multi_values = frozenset(reg.multi_properties())
-    return reg
+        sources = doc.get("sources") or {}
+        if not isinstance(sources, dict):
+            bad(f"ext/{name}: `sources` must be a mapping of name to trust")
+            sources = {}
+        for sname, raw in sources.items():
+            sspec = _coerce_source(str(sname), raw, domain)
+            if sspec is None:
+                bad(f"ext/{name}: source {sname}: trust must be a number from 0 to 1")
+                continue
+            srcs[sspec.name] = sspec
+    return ExtRegistry(list(props.values()), list(ents.values()), list(srcs.values()))

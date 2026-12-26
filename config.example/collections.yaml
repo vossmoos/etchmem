@@ -1,0 +1,23 @@
+# Collections are saved views over the one shared memory. Nothing is copied:
+# a belief belongs to every collection whose filter it matches.
+#
+#   scopes        scope names; * and ? match (support-*). Left out = any scope.
+#   kinds         fact, instruction, experience. Left out = any kind.
+#   properties    only these properties. Left out = any.
+#   entity_types  only subjects of these types. Left out = any.
+#
+# `all` is built in: everything in memory.
+collections:
+  outreach-playbook:
+    description: How outreach messages are written, which angles to choose, which data to prioritise.
+    scopes: [outreach]
+    kinds: [instruction, experience]
+
+  product-facts:
+    description: What we sell, to whom, and against whom.
+    scopes: [products]
+    kinds: [fact]
+
+  support-knowledge:
+    description: Everything learned in support.
+    scopes: ["support*"]

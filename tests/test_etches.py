@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient              # noqa: E402
 
 from app import config as _config                      # noqa: E402
 from app import main as app_main                       # noqa: E402
-from app import mcp_server                             # noqa: E402
 from app.agents import (                               # noqa: E402
     ClaimExtractor, ConflictResolver, ConflictResolution, ExtractedClaim,
     ExtractionResult,
@@ -113,9 +112,9 @@ def test_min_confidence_and_status():
     assert svc.etches(scope="rm", status="contested").total == 0
 
 
-def test_mcp_tool_and_rest_endpoint_agree():
-    _svc()
-    tool = mcp_server.etches(scope="rm", property=["incorrect_assumption"])
+def test_service_and_rest_endpoint_agree():
+    svc = _svc()
+    tool = svc.etches(scope="rm", property=["incorrect_assumption"]).model_dump()
     rest = TestClient(app_main.app).get(
         "/etches", params={"scope": "rm", "property": "incorrect_assumption"}).json()
     assert tool["total"] == rest["total"] == 2

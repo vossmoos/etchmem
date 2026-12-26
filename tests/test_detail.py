@@ -136,7 +136,9 @@ def test_same_label_new_wording_latest_wins_and_corroborates(tmp_path):
     assert e.version == 2                                       # wording change is a new version
     assert e.details[0].detail == "newer, fuller wording"
     assert e.confidence > 0.5                                   # two sources, one label
-    assert len(e.claim_ids) == 1                                # identity stayed on the label
+    assert len(e.claim_ids) == 2                                # one item, two statements of it
+    item = svc.stores.right.items_of(e.id)[0]                   # the item has its own history
+    assert (item.id, item.version) == ("company_acme::avoid_pattern::core_framing", 2)
     hist = svc.history(e.id)
     assert hist[0]["details"][0]["detail"] == "old wording"     # nothing lost
 
