@@ -28,6 +28,7 @@ from typing import Any, Sequence
 
 from app.db import Db, connect
 from app.hashing import content_hash
+from app.text import normalize_value
 
 # Signal status lifecycle (the in-process "queue" contract).
 S_NEW = "new"
@@ -106,7 +107,11 @@ class Claim:
     value: str
     value_norm: str
     polarity: str = "asserted"              # "asserted" | "negated"
+    # When the fact became true, as last stated. Repeats of one statement merge
+    # into one claim: `event_time` keeps the newest date (what the gate's
+    # recency rule needs), `first_event_time` the earliest (since when).
     event_time: float = 0.0
+    first_event_time: float = 0.0
     ingest_time: float = 0.0
     sources: list[str] = field(default_factory=list)
     evidence_signal_ids: list[str] = field(default_factory=list)
@@ -173,6 +178,12 @@ class Etch:
     parent_id: str | None = None
     item_key: str | None = None
     item_name: str | None = None
+    # When what the belief says happened, by the dates on the statements in
+    # force for its current value: the earliest (`occurred_at`, since when it
+    # holds) and the latest (`last_occurred_at`, when it was last stated to).
+    # 0.0 = not known. A list spans its items.
+    occurred_at: float = 0.0
+    last_occurred_at: float = 0.0
 
 
 @dataclass
@@ -181,6 +192,23 @@ class Hit:
     content: str
     similarity: float
     row: dict[str, Any]
+
+
+def occurred_span(claims: Sequence[Claim], value: str | None = None) -> tuple[float, float]:
+    """When what a belief says happened: the earliest and the latest date on
+    the statements that assert it. `value` narrows to the statements of that
+    value (the current one of a single belief); when none carries it, as after
+    a resolver reworded it, every asserting statement counts. (0.0, 0.0) = no
+    dated statement."""
+    asserted = [c for c in claims if c.polarity == "asserted" and c.event_time]
+    if value is not None:
+        wanted = normalize_value(value)
+        asserted = [c for c in asserted
+                    if wanted in (c.value_norm, normalize_value(c.detail or ""))] or asserted
+    if not asserted:
+        return 0.0, 0.0
+    return (min(c.first_event_time or c.event_time for c in asserted),
+            max(c.event_time for c in asserted))
 
 
 def _j(x: Any) -> str:
@@ -261,13 +289,13 @@ _N_SIGNAL_COLS = len(_SIGNAL_COLS.split(","))
 _CLAIM_COLS = """id, entity_id, entity_name, property, value, value_norm,
                 polarity, event_time, ingest_time, sources,
                 evidence_signal_ids, corroboration_count, confidence, scope,
-                status, created_at, updated_at, value_entity_id, detail"""
+                status, created_at, updated_at, value_entity_id, detail, first_event_time"""
 
 _ETCH_COLS = """id, entity_id, entity_name, property, current_value, status,
                 confidence, narrative, version, scope, source, claim_ids,
                 source_ids, created_at, updated_at, embedding, value_entity_id,
                 details, evidence, value_weights, state, parent_id, item_key,
-                item_name"""
+                item_name, occurred_at, last_occurred_at"""
 
 # List items live in the same table as the beliefs they belong to; every read
 # of "the beliefs" leaves them out.
@@ -328,7 +356,8 @@ class LeftStore:
                     scope               VARCHAR,
                     status              VARCHAR,
                     created_at          {DOUBLE},
-                    updated_at          {DOUBLE}
+                    updated_at          {DOUBLE},
+                    first_event_time    {DOUBLE}
                 )""")
             self._migrate()
             for sql in (
@@ -360,6 +389,11 @@ class LeftStore:
         for col in ("value_entity_id", "detail"):
             if col not in ccols:
                 self._x(f"ALTER TABLE claims ADD COLUMN {col} VARCHAR")
+        if "first_event_time" not in ccols:
+            # Older claims kept only the newest date of a repeated statement.
+            self._x("ALTER TABLE claims ADD COLUMN first_event_time {DOUBLE}")
+            self._x("UPDATE claims SET first_event_time = event_time "
+                    "WHERE first_event_time IS NULL")
 
     # ── signals ──────────────────────────────────────────────────────────
 
@@ -451,13 +485,15 @@ class LeftStore:
         with self._lock:
             existing = self._x(
                 """SELECT sources, evidence_signal_ids, corroboration_count, event_time,
-                          detail
+                          detail, first_event_time
                    FROM claims WHERE id = ?""", [claim.id]).fetchone()
             if existing:
                 sources = sorted(set(_u(existing[0], []) + claim.sources))
                 evidence = sorted(set(_u(existing[1], []) + claim.evidence_signal_ids))
                 count = len(evidence)
                 event_time = max(existing[3] or 0.0, claim.event_time)
+                first = min(t for t in (existing[5] or existing[3], claim.first_event_time
+                                        or claim.event_time, event_time) if t)
                 # Same label, possibly new wording: the newest wording wins. An
                 # older signal arriving late never overwrites a newer detail.
                 detail = existing[4]
@@ -466,22 +502,24 @@ class LeftStore:
                 self._x(
                     """UPDATE claims SET sources = ?, evidence_signal_ids = ?,
                        corroboration_count = ?, event_time = ?, detail = ?, status = ?,
-                       updated_at = ? WHERE id = ?""",
+                       updated_at = ?, first_event_time = ? WHERE id = ?""",
                     [_j(sources), _j(evidence), count, event_time, detail, C_NEW,
-                     time.time(), claim.id])
+                     time.time(), first, claim.id])
             else:
                 self._x(
                     """INSERT INTO claims (id, entity_id, entity_name, property, value,
                         value_norm, polarity, event_time, ingest_time, sources,
                         evidence_signal_ids, corroboration_count, confidence, scope,
-                        status, created_at, updated_at, value_entity_id, detail)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        status, created_at, updated_at, value_entity_id, detail,
+                        first_event_time)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     [claim.id, claim.entity_id, claim.entity_name, claim.property,
                      claim.value, claim.value_norm, claim.polarity, claim.event_time,
                      claim.ingest_time, _j(claim.sources), _j(claim.evidence_signal_ids),
                      claim.corroboration_count, claim.confidence, claim.scope,
                      claim.status, claim.created_at, claim.updated_at,
-                     claim.value_entity_id, claim.detail])
+                     claim.value_entity_id, claim.detail,
+                     claim.first_event_time or claim.event_time])
 
     def pairs_with_new_claims(self) -> list[tuple[str, str]]:
         with self._lock:
@@ -706,7 +744,8 @@ class LeftStore:
             value_norm=r[5], polarity=r[6], event_time=r[7], ingest_time=r[8],
             sources=_u(r[9], []), evidence_signal_ids=_u(r[10], []),
             corroboration_count=r[11], confidence=r[12], scope=r[13], status=r[14],
-            created_at=r[15], updated_at=r[16], value_entity_id=r[17], detail=r[18])
+            created_at=r[15], updated_at=r[16], value_entity_id=r[17], detail=r[18],
+            first_event_time=r[19] or r[7] or 0.0)
 
 
 # ── Right store ──────────────────────────────────────────────────────────────
@@ -762,7 +801,9 @@ class RightStore:
                     state        VARCHAR,
                     parent_id    VARCHAR,
                     item_key     VARCHAR,
-                    item_name    VARCHAR
+                    item_name    VARCHAR,
+                    occurred_at  {DOUBLE},
+                    last_occurred_at {DOUBLE}
                 )""")
             self._x("""
                 CREATE TABLE IF NOT EXISTS claim_reviews (
@@ -909,6 +950,7 @@ class RightStore:
                 "CREATE INDEX IF NOT EXISTS usage_runs_run_idx ON usage_runs (run_id)",
                 "CREATE INDEX IF NOT EXISTS etches_value_entity_idx ON etches (value_entity_id)",
                 "CREATE INDEX IF NOT EXISTS etches_scope_idx ON etches (scope)",
+                "CREATE INDEX IF NOT EXISTS etches_occurred_idx ON etches (occurred_at)",
                 "CREATE INDEX IF NOT EXISTS claim_reviews_pair_idx ON claim_reviews (entity_id, property)",
                 "CREATE INDEX IF NOT EXISTS claim_reviews_state_idx ON claim_reviews (state)",
                 "CREATE INDEX IF NOT EXISTS activity_at_idx ON activity (happened_at)",
@@ -931,6 +973,12 @@ class RightStore:
                     "parent_id", "item_key", "item_name"):
             if col not in cols:
                 self._x(f"ALTER TABLE etches ADD COLUMN {col} VARCHAR")
+        # Beliefs folded before the dates were kept have none until
+        # `Stores.backfill_occurred` reads them from their statements.
+        self.occurred_missing = "occurred_at" not in cols
+        for col in ("occurred_at", "last_occurred_at"):
+            if col not in cols:
+                self._x(f"ALTER TABLE etches ADD COLUMN {col} {{DOUBLE}}")
         if "reason" not in self._db.columns("claim_reviews"):
             self._x("ALTER TABLE claim_reviews ADD COLUMN reason VARCHAR")
         vcols = self._db.columns("etch_versions")
@@ -1123,14 +1171,15 @@ class RightStore:
                     current_value, status, confidence, narrative, version, scope,
                     source, claim_ids, source_ids, created_at, updated_at, embedding,
                     value_entity_id, details, evidence, value_weights, state,
-                    parent_id, item_key, item_name)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,{VEC},?,?,?,?,?,?,?,?)""",
+                    parent_id, item_key, item_name, occurred_at, last_occurred_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,{VEC},?,?,?,?,?,?,?,?,?,?)""",
                 [e.id, e.entity_id, e.entity_name, e.property, e.current_value, e.status,
                  e.confidence, e.narrative, e.version, e.scope, e.source,
                  _j(e.claim_ids), _j(e.source_ids), e.created_at, e.updated_at,
                  self._db.vec(e.embedding), e.value_entity_id, _j(e.details),
                  _j(e.evidence), _j(e.values), e.state or E_APPROVED,
-                 e.parent_id, e.item_key, e.item_name])
+                 e.parent_id, e.item_key, e.item_name,
+                 e.occurred_at or None, e.last_occurred_at or None])
 
     def items_of(self, parent_id: str, include_deprecated: bool = True) -> list[Etch]:
         """The items of one list, each a belief of its own, by name."""
@@ -1285,6 +1334,10 @@ class RightStore:
                     min_confidence: float | None = None,
                     limit: int = 500, offset: int = 0,
                     include_deprecated: bool = False,
+                    items: bool = False,
+                    occurred_from: float | None = None,
+                    occurred_to: float | None = None,
+                    sort: str = "updated",
                     ) -> tuple[list[tuple[Etch, str | None]], int]:
         """Beliefs matching plain filters, newest first, with the subject's type.
 
@@ -1292,8 +1345,22 @@ class RightStore:
         incorrect_assumption in scope X" is a WHERE clause, not a similarity
         ranking, so nothing drops out because its narrative embeds poorly.
         Returns one page and the total match count, for paging.
+
+        `items` returns a list as its items, each a belief of its own, instead
+        of as one row. `occurred_from` / `occurred_to` (inclusive) keep the
+        beliefs whose `occurred_at` lies between them; a belief without a date
+        matches neither. `sort="occurred"` orders by that date, newest first.
         """
-        clauses, params = ["e.parent_id IS NULL"], []
+        if items:
+            has_items = "EXISTS (SELECT 1 FROM etches i WHERE i.parent_id = e.id)"
+            clauses = [f"(e.parent_id IS NOT NULL OR NOT {has_items})"]
+        else:
+            clauses = ["e.parent_id IS NULL"]
+        params: list[Any] = []
+        if occurred_from is not None:
+            clauses.append("e.occurred_at >= ?"); params.append(occurred_from)
+        if occurred_to is not None:
+            clauses.append("e.occurred_at <= ?"); params.append(occurred_to)
         sc, sp = scope_clause("e.scope", scope)
         if sc:
             clauses.append(sc); params.extend(sp)
@@ -1311,6 +1378,8 @@ class RightStore:
             clauses.append("(e.state IS NULL OR e.state <> 'deprecated')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         cols = ", ".join(f"e.{c.strip()}" for c in _ETCH_COLS.split(","))
+        order = ("COALESCE(e.occurred_at, 0) DESC, e.updated_at DESC" if sort == "occurred"
+                 else "e.updated_at DESC")
         with self._lock:
             total = int(self._x(
                 f"""SELECT count(*) FROM etches e
@@ -1319,7 +1388,7 @@ class RightStore:
             rows = self._x(
                 f"""SELECT {cols}, n.type FROM etches e
                     LEFT JOIN entities n ON n.id = e.entity_id {where}
-                    ORDER BY e.updated_at DESC, e.id LIMIT ? OFFSET ?""",
+                    ORDER BY {order}, e.id LIMIT ? OFFSET ?""",
                 [*params, limit, offset]).fetchall()
         return [(self._row_to_etch(r), r[-1]) for r in rows], total
 
@@ -1700,7 +1769,8 @@ class RightStore:
                     embedding=_vec(r[15]), value_entity_id=r[16], details=_u(r[17], []),
                     evidence=_u(r[18], {}), values=_u(r[19], []),
                     state=r[20] or E_APPROVED, parent_id=r[21], item_key=r[22],
-                    item_name=r[23])
+                    item_name=r[23], occurred_at=r[24] or 0.0,
+                    last_occurred_at=r[25] or 0.0)
 
 
     # ── values compared by meaning ──────────────────────────────────────────
@@ -2019,3 +2089,30 @@ class Stores:
                                         path=os.path.join(data_dir, "right.duckdb")))
         self.dim = dim
         self.engine = self.left._db.engine
+        if self.right.occurred_missing:
+            self.backfill_occurred()
+
+    def backfill_occurred(self) -> int:
+        """Date the beliefs folded before `occurred_at` was kept, from the
+        statements each one rests on. Runs once, when the columns are added."""
+        right = self.right
+        with right._lock:
+            rows = right._x(
+                """SELECT id, claim_ids, current_value, parent_id, property FROM etches
+                   WHERE occurred_at IS NULL""").fetchall()
+        lists = {r[3] for r in rows if r[3]}
+        done = 0
+        for etch_id, claim_ids, value, parent_id, _prop in rows:
+            claims = self.left.claims_by_ids(_u(claim_ids, []))
+            # An item's statements all name it; a list spans its items; a
+            # single belief is dated by the statements of its current value.
+            narrow = None if (parent_id or etch_id in lists) else value
+            first, last = occurred_span(claims, narrow)
+            if not first:
+                continue
+            with right._lock:
+                right._x("UPDATE etches SET occurred_at = ?, last_occurred_at = ? WHERE id = ?",
+                         [first, last, etch_id])
+            done += 1
+        right.occurred_missing = False
+        return done

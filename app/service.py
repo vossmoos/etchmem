@@ -116,6 +116,7 @@ def _etch_out(e: Etch, **override) -> EtchOut:
         evidence=e.evidence or None, values=e.values,
         claim_ids=e.claim_ids, source_ids=e.source_ids,
         state=e.state or E_APPROVED, parent_id=e.parent_id, item_name=e.item_name,
+        occurred_at=e.occurred_at, last_occurred_at=e.last_occurred_at,
         created_at=e.created_at, updated_at=e.updated_at)
     fields.update(override)
     return EtchOut(**fields)
@@ -394,13 +395,30 @@ class MemoryService(Governance, Versions):
                min_confidence: float | None = None,
                limit: int = ETCHES_DEFAULT_LIMIT, offset: int = 0,
                writers: list[str] | None = None, access=None,
-               include_deprecated: bool = False) -> EtchListResponse:
+               include_deprecated: bool = False,
+               items: bool = False,
+               occurred_from: str | float | None = None,
+               occurred_to: str | float | None = None,
+               sort: str = "updated") -> EtchListResponse:
         """Every belief matching the filters, newest first, one page at a time.
 
         For "all incorrect_assumption beliefs in scope X": exhaustive where
         `recall` ranks and cuts at top_k, and across subjects where `know`
         covers one. Unlike `export` it filters and writes nothing to disk.
+
+        `items` returns each list as its items. `occurred_from` / `occurred_to`
+        (ISO-8601 or epoch seconds, inclusive) keep what happened between them,
+        by `occurred_at`; `sort="occurred"` orders by that date. Raises
+        ValueError on a date that cannot be read or an unknown `sort`.
         """
+        if sort not in ("updated", "occurred"):
+            raise ValueError("sort: 'updated' or 'occurred'")
+        span = []
+        for name, given in (("occurred_from", occurred_from), ("occurred_to", occurred_to)):
+            at = parse_timestamp(given)
+            if at is None and given not in (None, ""):
+                raise ValueError(f"{name}: ISO-8601 time or epoch seconds")
+            span.append(at)
         limit = max(1, min(int(limit), ETCHES_MAX_LIMIT))
         offset = max(0, int(offset))
         scope = _scopes(scope)
@@ -408,7 +426,9 @@ class MemoryService(Governance, Versions):
             scope = access.narrow(scope)
         filters = dict(scope=scope, properties=_as_list(property),
                        entity_types=_as_list(entity_type), status=status or None,
-                       min_confidence=min_confidence, include_deprecated=include_deprecated)
+                       min_confidence=min_confidence, include_deprecated=include_deprecated,
+                       items=bool(items), occurred_from=span[0], occurred_to=span[1],
+                       sort=sort)
         views: dict[str, set[str]] = {}
         if writers is None and not _limited(access):
             rows, total = self.stores.right.list_etches(**filters, limit=limit, offset=offset)
@@ -433,6 +453,8 @@ class MemoryService(Governance, Versions):
             value_entity_id=e.value_entity_id, details=e.details,
             evidence=e.evidence or None, values=e.values,
             claim_ids=e.claim_ids, source_ids=e.source_ids, state=e.state or E_APPROVED,
+            parent_id=e.parent_id, item_name=e.item_name,
+            occurred_at=e.occurred_at, last_occurred_at=e.last_occurred_at,
             created_at=e.created_at, updated_at=e.updated_at) for e, etype in rows]
         self._tag(out)
         for item in out:
@@ -441,7 +463,8 @@ class MemoryService(Governance, Versions):
         for (e, _), item in zip(rows, out):
             item.value_conflicts = self._value_conflicts(e.entity_id, e.property)
         return EtchListResponse(etches=out, count=len(out), total=total,
-                                limit=limit, offset=offset)
+                                limit=limit, offset=offset,
+                                occurred_from=span[0], occurred_to=span[1])
 
     # ── values compared by meaning ───────────────────────────────────
 
@@ -614,12 +637,18 @@ class MemoryService(Governance, Versions):
                 details = snap.get("details") or []
                 evidence = snap.get("evidence") or None
                 values = snap.get("values") or []
+                # The dates on the row describe today's value. Of an older one
+                # only the newest fact behind it was kept.
+                occurred = (0.0, snap.get("event_at") or 0.0)
+            else:
+                occurred = (e.occurred_at, e.last_occurred_at)
             if status == "contested":
                 contested += 1
             out.append(_etch_out(
                 e, current_value=value, status=status, confidence=confidence,
                 narrative=narrative, version=version, details=details,
-                evidence=evidence, values=values, updated_at=updated_at))
+                evidence=evidence, values=values, updated_at=updated_at,
+                occurred_at=occurred[0], last_occurred_at=occurred[1]))
             if e.id in views:
                 _reduce(out[-1], views[e.id])
         self._attach_quotes(out, as_of_ts, as_of_basis, full=quotes == "full",

@@ -29,6 +29,9 @@ You see published knowledge only, in the collections your key was granted.
      short description of the situation.
    - You need every belief of one kind across subjects: `etches` with
      `property`.
+   - You need what happened in a period: `etches` with `items=true`,
+     `occurred_from`, `occurred_to` and `sort="occurred"`. Each belief carries
+     `occurred_at`, when it happened.
 3. **Act** on what you found.
 4. **When you learn something: `remember`.** A correction from a person, a
    decision, an outcome, a lesson. Write it as it was said, in full sentences,

@@ -331,20 +331,34 @@ def etches(scope: list[str] | None = Query(default=None),
            writers: list[str] | None = Query(default=None),
            collection: list[str] | None = Query(default=None),
            kind: list[str] | None = Query(default=None),
-           include_deprecated: bool = False) -> EtchListResponse:
+           include_deprecated: bool = False,
+           items: bool = False,
+           occurred_from: str | None = None,
+           occurred_to: str | None = None,
+           sort: str = "updated") -> EtchListResponse:
     """Every belief matching the filters — exhaustive, not similarity-ranked.
 
     `scope`, `property`, `entity_type`, `collection` and `kind` repeat
     (`?property=a&property=b`) or take a comma-separated list. Newest first;
     page with `offset` until `offset + count >= total`.
+
+    `occurred_from` / `occurred_to` (ISO-8601 or epoch seconds, inclusive) keep
+    what happened between them, by each belief's `occurred_at`. `items=true`
+    returns a list as its items, each with its own date, which is what a
+    timeline needs. `sort=occurred` orders by that date, newest first.
     """
     if include_deprecated:
         _admin()
-    return get_service().etches(scope=scope, property=property, entity_type=entity_type,
-                                status=status, min_confidence=min_confidence,
-                                limit=limit, offset=offset, writers=writers,
-                                access=_reader(collection, kind),
-                                include_deprecated=include_deprecated)
+    try:
+        return get_service().etches(
+            scope=scope, property=property, entity_type=entity_type,
+            status=status, min_confidence=min_confidence,
+            limit=limit, offset=offset, writers=writers,
+            access=_reader(collection, kind),
+            include_deprecated=include_deprecated, items=items,
+            occurred_from=occurred_from, occurred_to=occurred_to, sort=sort)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @router.get("/values", response_model=ValueListResponse)
