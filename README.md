@@ -705,6 +705,47 @@ spanning the whole period, then check that `claims.event_time` actually spans it
 rather than clustering on load day. If it clusters, nothing downstream is
 trustworthy and no amount of later tuning fixes it.
 
+## When it happened: dates on beliefs
+
+Every belief and every item of a list says when what it states happened, by the
+dates on the statements behind it (a date read from the text, else the signal's
+`occurred_at`, else when it arrived):
+
+| Field | Meaning |
+|---|---|
+| `occurred_at` | The earliest date on the statements of the current value: since when it holds, or when the event took place. |
+| `last_occurred_at` | The latest date on those statements: when it was last stated to hold. |
+
+Both are epoch seconds; `0.0` means not known. A single belief is dated by its
+current value, not by the values before it. An item of a list is dated on its
+own. A list spans its items. The two differ when several sources report one
+thing on different days: three articles about one appointment give one item,
+dated by the first.
+
+`GET /v1/etches` filters and orders by `occurred_at`:
+
+```bash
+# what happened at any company between January and March, newest first
+curl "localhost:8000/v1/etches?entity_type=company&items=true\
+&occurred_from=2026-01-01T00:00:00Z&occurred_to=2026-03-31T23:59:59Z&sort=occurred"
+```
+
+- `occurred_from`, `occurred_to`: ISO-8601 or epoch seconds, inclusive. Give a
+  time zone; a time without one is read in the server's. A belief without a
+  date matches no window.
+- `items=true` returns each list as its items instead of as one row, so every
+  entry has its own date. Beliefs that are not lists come back as before.
+- `sort=occurred` orders by `occurred_at`, newest first (default: last changed).
+
+`know`, `items`, `dossier`, `export` and `associate` return the same two fields.
+With `as_of`, `occurred_at` is `0.0`: the dates describe today's value, and of an
+older one only the newest fact behind it was kept (`last_occurred_at`).
+
+Upgrading: the columns are added at the first start and filled from the
+statements each belief rests on. A statement that was repeated before the
+upgrade kept only its newest date, so such a belief starts with `occurred_at`
+equal to `last_occurred_at`.
+
 ## How beliefs change over time
 
 Facts get withdrawn, states move on, and people of different standing
@@ -1153,7 +1194,7 @@ existing clients).
 | `POST /export` | Dump all etches to JSON files. |
 | `POST /associate` | What the memory holds for a phrase: matching beliefs, their subjects' facts, and connected nodes. |
 | `GET /entity/{ref}/etches` | **Every** belief about one subject — exhaustive, not ranked. |
-| `GET /etches` | **Every** belief matching filters — `scope`, `property`, `entity_type` (repeat or comma-separate), `status`, `min_confidence`; paged with `limit`/`offset`, `total` counts all matches. Writes nothing to disk. |
+| `GET /etches` | **Every** belief matching filters — `scope`, `property`, `entity_type` (repeat or comma-separate), `status`, `min_confidence`; paged with `limit`/`offset`, `total` counts all matches. `occurred_from` / `occurred_to` keep what happened between two dates, `items=true` returns lists as their items, `sort=occurred` orders by that date. Writes nothing to disk. |
 | `GET /values` | Single values of `match: meaning` properties: every one matching `scope` / `property` / `entity`, or with `q` the closest in meaning. Evidence and contradictions per value. |
 | `POST /admin/consolidate` | Fold restated values and mark contradicting ones. Dry run by default. |
 | `GET /etch/{id}/history` | Version timeline of one belief, or of one item of a list. |
@@ -1286,7 +1327,7 @@ nothing that is published.
 
 | Tool | For |
 |------|-----|
-| `etches` | Every belief matching filters, across subjects; paged. |
+| `etches` | Every belief matching filters, across subjects; paged. With `items`, `occurred_from`, `occurred_to` and `sort="occurred"`: a timeline. |
 | `values` | Values of properties compared by meaning, or the closest to a text. |
 | `search` | What is known about a topic, grouped by subject. |
 | `catalogue` | How much is known per collection, scope, kind and property. |

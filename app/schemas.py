@@ -259,6 +259,13 @@ class EtchOut(BaseModel):
         None, description="Set on an item of a list: the list it belongs to.")
     item_name: str | None = Field(
         None, description="Set on an item of a list: its name. `current_value` is its content.")
+    occurred_at: float = Field(
+        0.0, description="When what the belief says happened (epoch seconds): the "
+                         "earliest date on the statements of its current value. A "
+                         "list spans its items. 0.0 = not known.")
+    last_occurred_at: float = Field(
+        0.0, description="The latest date on those statements: when it was last "
+                         "stated to hold. 0.0 = not known.")
     created_at: float
     updated_at: float
 
@@ -347,6 +354,9 @@ class EtchListResponse(BaseModel):
     total: int = 0
     limit: int
     offset: int = 0
+    occurred_from: float | None = Field(
+        None, description="The filter as it was read, epoch seconds.")
+    occurred_to: float | None = None
 
 
 # ── know ─────────────────────────────────────────────────────────────

@@ -303,14 +303,28 @@ def etches(
     kind: str | list[str] | None = None,
     limit: int = 100,
     offset: int = 0,
+    items: bool = False,
+    occurred_from: str | float | None = None,
+    occurred_to: str | float | None = None,
+    sort: str = "updated",
 ) -> dict[str, Any]:
     """EVERY belief matching the filters, across subjects — exhaustive, not
     ranked. Use it for "every known fault of every product": name the
     `property` (and `scope`, `entity_type`, `kind`, `collection` to narrow).
-    Newest first; page with `offset` until `offset + count >= total`."""
-    return _svc().etches(scope=scope, property=property, entity_type=entity_type,
-                         status=status, min_confidence=min_confidence, limit=limit,
-                         offset=offset, access=_reader(collection, kind)).model_dump()
+    Newest first; page with `offset` until `offset + count >= total`.
+
+    For a timeline ("what happened at these companies last quarter"): set
+    `items=true` so each entry of a list comes back on its own, give
+    `occurred_from` / `occurred_to` (ISO-8601 or epoch seconds) and
+    `sort="occurred"`. Each belief carries `occurred_at`, when it happened."""
+    try:
+        return _svc().etches(scope=scope, property=property, entity_type=entity_type,
+                             status=status, min_confidence=min_confidence, limit=limit,
+                             offset=offset, access=_reader(collection, kind), items=items,
+                             occurred_from=occurred_from, occurred_to=occurred_to,
+                             sort=sort).model_dump()
+    except ValueError as e:
+        return {"error": str(e)}
 
 
 @mcp.tool()

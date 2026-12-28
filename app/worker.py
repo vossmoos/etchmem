@@ -36,7 +36,7 @@ from app.gate import ROUTE_CONTESTED, route_and_resolve, select_details
 from app.hashing import claim_hash
 from app.stores import (
     C_NEW, C_CONSOLIDATED, S_BATCHED, S_EXTRACTED, S_NEW,
-    Claim, Etch, Stores, content_key, item_id, pair_sig, value_id,
+    Claim, Etch, Stores, content_key, item_id, occurred_span, pair_sig, value_id,
     E_APPROVED, E_DEPRECATED, NAME_ONLY, R_APPROVED, R_CANDIDATE, R_REJECTED,
     WAIT_DISPUTED, WAIT_EVIDENCE, WAIT_PERSON, WAIT_REOPENED,
 )
@@ -1097,6 +1097,7 @@ class Pipeline:
                            or _active(item.values) != _active(decision.values))
                 version = item.version + 1 if changed else item.version
                 created_at = item.created_at
+            occurred = occurred_span(claims)
             right.upsert_etch(Etch(
                 id=iid, entity_id=entity_id, entity_name=entity_name, property=prop,
                 current_value=content or name, status=status, confidence=confidence,
@@ -1106,7 +1107,8 @@ class Pipeline:
                 source_ids=sorted({sid for c in claims for sid in c.evidence_signal_ids}),
                 created_at=created_at, updated_at=now, details=item_details,
                 evidence=decision.evidence, values=decision.values, state=E_APPROVED,
-                parent_id=parent_id, item_key=key, item_name=name))
+                parent_id=parent_id, item_key=key, item_name=name,
+                occurred_at=occurred[0], last_occurred_at=occurred[1]))
             if changed:
                 event_at = max((c.event_time for c in claims if c.event_time), default=now)
                 right.add_version(iid, version, content or name, status, confidence, narrative,
@@ -1344,6 +1346,9 @@ class Pipeline:
             sources = sorted({s for c in claims for s in c.sources})
             new_claim_ids = [c.id for c in claims if c.status == C_NEW]
 
+            # A list spans its items; a single belief is dated by the
+            # statements of the value now in force.
+            occurred = occurred_span(claims, None if is_list else value)
             etch = Etch(
                 id=etch_id, entity_id=entity_id, entity_name=entity_name, property=prop,
                 current_value=value, status=status, confidence=confidence,
@@ -1354,6 +1359,7 @@ class Pipeline:
                 embedding=self._embed.embed_one(narrative),
                 value_entity_id=value_entity_id, details=details,
                 evidence=evidence, values=values,
+                occurred_at=occurred[0], last_occurred_at=occurred[1],
             )
             self._s.right.upsert_etch(etch)
 
