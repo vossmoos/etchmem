@@ -24,10 +24,15 @@ class Settings(BaseSettings):
     # Stage 3: conflict resolution + narrative (most capable model).
     etch_model: str = "openai:gpt-5.5"
     openai_api_key: str | None = None
+    # For `mistral:` models (e.g. "mistral:mistral-5-nano") and EMBEDDING_PROVIDER=mistral.
+    mistral_api_key: str | None = None
 
     # ── Embeddings ─────────────────────────────────────────────────────────
-    embedding_provider: str = "openai"          # "openai" | "local" | "fake"
+    # The vector size is fixed by the model (openai 1536, mistral 1024, local 384)
+    # and stored in the database: changing provider or model needs a new database.
+    embedding_provider: str = "openai"          # "openai" | "mistral" | "local" | "fake"
     openai_embedding_model: str = "text-embedding-3-small"
+    mistral_embedding_model: str = "mistral-embed"     # 1024 dimensions
     # Multilingual MiniLM via fastembed/ONNX (see requirements-local.txt).
     local_embedding_model: str = (
         "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -288,8 +293,10 @@ _ENV_ALIASES = {
     "claim_model": "ETCHMEM_CLAIM_MODEL",
     "etch_model": "ETCHMEM_ETCH_MODEL",
     "openai_api_key": "OPENAI_API_KEY",
+    "mistral_api_key": "MISTRAL_API_KEY",
     "embedding_provider": "EMBEDDING_PROVIDER",
     "openai_embedding_model": "OPENAI_EMBEDDING_MODEL",
+    "mistral_embedding_model": "MISTRAL_EMBEDDING_MODEL",
     "local_embedding_model": "LOCAL_EMBEDDING_MODEL",
     "database_url": "ETCHMEM_DATABASE_URL",
     "database_schema": "ETCHMEM_DATABASE_SCHEMA",

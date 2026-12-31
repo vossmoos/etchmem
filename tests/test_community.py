@@ -655,7 +655,7 @@ def test_the_example_configuration_is_valid():
 def test_health_reports_the_configuration_and_a_refused_change(svc, cfg):
     h = _client(None).get("/v1/health").json()
     assert h["config"] == stream.current().version and h["config_mode"] == "folder"
-    assert h["config_error"] == [] and h["auth"] is True and h["version"] == "1.0.0"
+    assert h["config_error"] == [] and h["auth"] is True and h["version"] == "1.0.2"
     _write(cfg, collections="collections:\n  bad:\n    kinds: [rumour]\n")
     h = _client(None).get("/v1/health").json()
     assert h["config_error"] and h["status"] == "ok"

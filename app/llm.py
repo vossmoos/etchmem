@@ -1,13 +1,16 @@
 """Model objects for the cascade.
 
-A model string is normally handed to Pydantic AI as-is (``openai:gpt-5-mini``,
-``mistral:mistral-small-2603``). ``ETCHMEM_RELAX_CHAT_METADATA`` builds every
-``openai:`` model with one shared HTTP client that tolerates OpenAI-compatible
-gateways. Those gateways sometimes attach a chat ``metadata`` object whose
-values are not strings; the OpenAI SDK types that field as a string map and
-rejects the whole reply. A metadata object that is already a string map is
-left as it is, so a real OpenAI response is unchanged. Other providers are
-never wrapped.
+``openai:`` and ``mistral:`` model strings (``openai:gpt-5-mini``,
+``mistral:mistral-5-nano``) are built here, with one connection pool per event
+loop: etchmem calls its models from several threads. Any other provider's
+string is handed to Pydantic AI as-is.
+
+``ETCHMEM_RELAX_CHAT_METADATA`` builds every ``openai:`` model with one shared
+HTTP client that tolerates OpenAI-compatible gateways. Those gateways sometimes
+attach a chat ``metadata`` object whose values are not strings; the OpenAI SDK
+types that field as a string map and rejects the whole reply. A metadata object
+that is already a string map is left as it is, so a real OpenAI response is
+unchanged. Other providers are never wrapped.
 """
 from __future__ import annotations
 
@@ -99,19 +102,39 @@ class _LegacyLoopLocalTransport(_LoopLocal, httpx.AsyncBaseTransport):
     """:class:`_LoopLocal` for the legacy ``httpx`` client of ``ETCHMEM_RELAX_CHAT_METADATA``."""
 
 
-def _api_key() -> str:
+def _api_key(env: str = "OPENAI_API_KEY", configured: str | None = None) -> str:
     # A missing key must not stop startup.
-    key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+    key = (configured or os.environ.get(env) or "").strip()
     if not key:
-        logger.error("OPENAI_API_KEY is not set: openai models will refuse every call.")
-        key = "missing-OPENAI_API_KEY"
+        provider = env.split("_")[0].lower()
+        logger.error("%s is not set: %s models will refuse every call.", env, provider)
+        key = f"missing-{env}"
     return key
 
 
+def _mistral_model(name: str):
+    """What Pydantic AI builds for "mistral:<name>", with one connection pool per event loop.
+    Its own client shares one pool between every thread, so parallel extraction calls fail
+    ("bound to a different event loop")."""
+    from pydantic_ai.models import get_user_agent
+    from pydantic_ai.models.mistral import MistralModel
+    from pydantic_ai.providers.mistral import MistralProvider
+
+    client = httpx2.AsyncClient(
+        transport=LoopLocalTransport(httpx2.AsyncHTTPTransport),
+        timeout=httpx2.Timeout(600.0, connect=5.0),
+        headers={"User-Agent": get_user_agent()},
+    )
+    key = _api_key("MISTRAL_API_KEY", settings.mistral_api_key)
+    return MistralModel(name, provider=MistralProvider(api_key=key, http_client=client))
+
+
 def model_for(spec: str):
-    """The argument for ``Agent(...)``: the string itself, or a relaxed OpenAI model."""
+    """The argument for ``Agent(...)``: an OpenAI or Mistral model, or the string itself."""
     spec = (spec or "").strip()
     provider, sep, name = spec.partition(":")
+    if sep and provider == "mistral" and name:
+        return _mistral_model(name)
     if not (sep and provider == "openai" and name):
         return spec
     from pydantic_ai.models import get_user_agent

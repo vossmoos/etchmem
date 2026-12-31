@@ -66,9 +66,9 @@ def test_other_providers_stay_strings_and_openai_gets_one_pool_per_loop(monkeypa
     # The same Responses API model Pydantic AI builds for the string, with a pool per loop.
     assert isinstance(model, OpenAIResponsesModel) and model.model_name == "gpt-5-mini"
     assert isinstance(model.client._client._transport, LoopLocalTransport)
-    assert model_for("mistral:mistral-small-2603") == "mistral:mistral-small-2603"
+    assert model_for("anthropic:claude-haiku-5-5") == "anthropic:claude-haiku-5-5"
     monkeypatch.setattr(settings, "relax_chat_metadata", True)
-    assert model_for("mistral:mistral-small-2603") == "mistral:mistral-small-2603"
+    assert model_for("anthropic:claude-haiku-5-5") == "anthropic:claude-haiku-5-5"
     assert model_for("") == ""
 
 
