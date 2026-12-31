@@ -1469,8 +1469,16 @@ Via environment / `.env` (see `.env.example`). Highlights:
   chat replies add a `metadata` object the SDK rejects (values must be strings).
   One switch wraps every `openai:` model; a real string map is kept. Point
   `OPENAI_BASE_URL` at the gateway. Other providers are unchanged.
-- `EMBEDDING_PROVIDER` — `openai` (default), `local` (fastembed/ONNX; needs
-  `requirements-local.txt`), or `fake` (tests).
+- `MISTRAL_API_KEY` — for `mistral:` model strings (for example
+  `ETCHMEM_CLAIM_MODEL=mistral:mistral-5-nano`) and for `EMBEDDING_PROVIDER=mistral`.
+- `EMBEDDING_PROVIDER` — `openai` (default, 1536 dimensions), `mistral`
+  (`MISTRAL_EMBEDDING_MODEL`, default `mistral-embed`, 1024 dimensions), `local`
+  (fastembed/ONNX; needs `requirements-local.txt`), or `fake` (tests). The vector
+  size is stored in the database, so etchmem refuses to start on data built with
+  another embedding model: use a new database, schema or data dir. The default
+  thresholds (`ETCHMEM_SIGNAL_DEDUP_DISTANCE`, `ETCHMEM_ENTITY_SIM_THRESHOLD`,
+  `ETCHMEM_VALUE_SIM`) were chosen on OpenAI embeddings; check them on your data
+  after switching the model.
 - `LOCAL_EMBEDDING_MODEL` — default
   `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`. Weights cache
   under `$ETCHMEM_DATA_DIR/fastembed`.
@@ -1524,7 +1532,7 @@ Via environment / `.env` (see `.env.example`). Highlights:
 app/
   config.py     env-driven settings (+ cascade models, worker cadence)
   schemas.py    request/response models
-  embeddings.py pluggable EmbeddingProvider (openai | local | fake)
+  embeddings.py pluggable EmbeddingProvider (openai | mistral | local | fake)
   text.py       entity-name / value normalization, slugs
   hashing.py    content + claim hashing (corroboration & idempotency)
   db.py         one SQL surface over PostgreSQL + pgvector or DuckDB
