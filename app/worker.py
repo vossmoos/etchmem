@@ -12,6 +12,13 @@ runs `run_once()` forever on a cadence inside the API process.
 
 Crash-safety: a row's status advances only after its work commits, so a crash
 mid-tick just reprocesses cleanly; hashes make every step idempotent.
+
+Locking: `write_lock` is held while something is written and never while a pass
+waits for a model to read signals. A pass reads a step of signals without it,
+then writes and folds that step, then reads the next. So memory stays writable
+during a long pass, what was read is kept if the process stops, and beliefs
+appear while the rest is still being read. `_pass_lock` keeps two passes (the
+worker's tick and POST /sleep) from reading the same signals.
 """
 from __future__ import annotations
 
@@ -20,8 +27,9 @@ import logging
 import random
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
@@ -123,6 +131,30 @@ def _with_retry(fn):
     raise last  # type: ignore[misc]
 
 
+# How often one claim may ask for a model's judgement outside the write lock. After
+# that it is asked while the lock is held: the values it is compared with changed
+# every time, and the claim has to be written at some point.
+_MAX_ASKS = 3
+
+
+class _AskJudge(Exception):
+    """A value has to be compared by a model before its claim can be written.
+
+    Raised while the write lock is held, so that the question is asked without it:
+    the pass lets go of the lock, asks, and writes the claim again with the answer."""
+
+    def __init__(self, key: tuple) -> None:
+        super().__init__("a value judgement is needed")
+        self.key = key
+
+
+def _add(total: TickSummary, part: TickSummary) -> None:
+    """Add the counters of one piece of work to the tick's."""
+    for name, value in part.__dict__.items():
+        if isinstance(value, int) and value:
+            setattr(total, name, getattr(total, name) + value)
+
+
 def _ago(seconds: float) -> str:
     """'5 min earlier', '3 h earlier', '2 days earlier'."""
     seconds = max(0.0, seconds)
@@ -205,7 +237,14 @@ class Pipeline:
         # the declared properties). None = the extractor was given, keep it.
         self._extractor_factory = extractor_factory
         # One writer at a time: a tick and a consolidation run never interleave.
+        # Held while writing only; a pass reads its signals without it (see run_once).
         self.write_lock = threading.RLock()
+        # One pass at a time: the worker's tick and POST /sleep never read the same
+        # signals twice. Held for a whole pass, model calls included, and taken by
+        # nothing else, so it keeps nobody from writing.
+        self._pass_lock = threading.Lock()
+        # The judgements a pass asked for outside the write lock, per thread.
+        self._asked = threading.local()
         # Scope versions: beliefs that change in one action are published
         # together, under the name of whoever published them.
         stores.right.journal = []
@@ -257,13 +296,18 @@ class Pipeline:
     # ── one full tick ──────────────────────────────────────────────────────
 
     def run_once(self) -> TickSummary:
+        """One tick. The write lock is taken for each write, not for the tick:
+        reading signals is model calls, which take minutes on a backlog, and
+        nothing else could be written (or taught) for as long as they ran."""
         summary = TickSummary()
         self.sync_config()
-        with self.write_lock:
-            self.batch_pass(summary)
+        with self._pass_lock:
+            with self.write_lock:
+                self.batch_pass(summary)
             self.extract_pass(summary)
-            self.fold_pass(summary)
-            self._s.left.expire()
+            with self.write_lock:
+                self.fold_pass(summary)
+                self._s.left.expire()
         return summary
 
     # ── Stage 1: batch / dedup ───────────────────────────────────────────────
@@ -307,11 +351,10 @@ class Pipeline:
         if not eligible_all:
             return
 
-        # ── LLM fan-out: bounded concurrency, retries ─────────────────────
-        # Signals without a conversation are batched as before. Signals said in a
-        # conversation form one lane per conversation and are read in the order
-        # they were said, each seeing the ones before it. Lanes and batches run in
-        # parallel; all writes happen sequentially below.
+        # ── What is read together ─────────────────────────────────────────
+        # Signals without a conversation go a few to a model call. Signals said in
+        # a conversation form one lane per conversation and are read one by one, in
+        # the order they were said, each seeing the ones before it.
         size = max(1, settings.extract_llm_batch_size)
         loose: dict[str, list] = {}
         lanes: dict[tuple, list] = {}
@@ -321,98 +364,199 @@ class Pipeline:
                 lanes.setdefault((s.scope, conv), []).append(s)
             else:
                 loose.setdefault(s.scope, []).append(s)
-        units: list[tuple[list, bool]] = [
+        work: deque[tuple[list, bool]] = deque(
             (group[i:i + size], False) for group in loose.values()
-            for i in range(0, len(group), size)]
-        units += [(sorted(group, key=lambda x: (x.event_at, x.created_at)), True)
-                  for group in lanes.values()]
-        unit_results: list[list | None] = [None] * len(units)
+            for i in range(0, len(group), size))
+        work.extend((sorted(group, key=lambda x: (x.event_at, x.created_at)), True)
+                    for group in lanes.values())
 
-        def _run_unit(i):
-            sigs, conversational = units[i]
-            if not conversational:
-                return self._read(sigs, None, None)
-            out, earlier = [], []
-            for sig in sigs:
-                view, focus = self._conversation(sig, earlier)
-                (row,) = self._read([sig], [view], [focus])
-                out.append(row)
-                earlier.append((sig, row[1], row[0], row[2]))
-            return out
-
-        if len(units) == 1:
-            try:
-                unit_results[0] = _run_unit(0)
-            except Exception:
-                log.exception("extraction failed; signals stay 'batched' and retry next tick")
-        else:
-            with ThreadPoolExecutor(max_workers=max(1, settings.extract_concurrency)) as pool:
-                futures = {pool.submit(_run_unit, i): i for i in range(len(units))}
-                for fut in as_completed(futures):
-                    i = futures[fut]
-                    try:
-                        unit_results[i] = fut.result()
-                    except Exception:
-                        log.exception("extraction unit %d failed; its signals stay "
-                                      "'batched' and retry next tick", i)
-
-        now = time.time()
-        reps_with_results = [
-            (rep, *row)
-            for (sigs, _), rows in zip(units, unit_results) if rows is not None
-            for rep, row in zip(sigs, rows)]
-
-        for rep, result, resolution, keep, view in reps_with_results:
-            members = self._s.left.signals_with_canonical(rep.id)
-            sources = sorted({m.source for m in members})
-            evidence_ids = sorted({m.id for m in members})
-
-            kept = []
-            for j, ec in enumerate(result.claims):
-                if keep is not None and not (j < len(keep) and keep[j]):
-                    log.info("dropping unsupported claim %s · %s (signal %s)",
-                             ec.entity_name, ec.property, rep.id[:12])
-                    summary.claims_unsupported += 1
-                    continue
-                kept.append(ec)
-            if resolution is not None or view is not None:
-                # What the signal was found to be about, in which conversation, and
-                # what it brought to mind: part of the record.
-                meta = dict(rep.metadata or {})
-                if resolution is not None:
-                    meta["subjects"] = [r.model_dump() for r in resolution.subjects]
-                    meta["associations"] = [a.model_dump() for a in resolution.associations]
-                    if resolution.meaning:
-                        meta["meaning"] = resolution.meaning
-                if view is not None:
-                    meta["focus"] = list(view.focus)
-                self._s.left.update_signal_metadata(rep.id, meta)
-
-            touched: list[str] = []
-            claims = self._repair_compound_subjects(rep, kept, summary)
-            for ec in claims:
-                subjects = self._subjects_for(ec, rep.scope)
-                if not subjects:
-                    # Ignored subject type, or a name we could not attach a fact
-                    # to safely. Unattached beats attached to the wrong thing.
-                    summary.claims_dropped += 1
-                    continue
-                for entity in subjects:
-                    self._write_claim(ec, entity, rep, sources, evidence_ids,
-                                      now, summary)
-                    touched.append(entity.id)
-            if resolution is not None:
-                for r in resolution.subjects:
-                    found = self._entities.find(r.name, r.entity_type, rep.scope)
-                    if found is not None:
-                        touched.append(found.id)
-            for conv in (rep.context_id, rep.context_parent):
-                self._s.right.touch_context(conv, touched, rep.event_at)
-
-            self._s.left.set_signal_status([m.id for m in members], S_EXTRACTED)
-            summary.extracted_signals += len(members)
+        # ── Read a step, write it, fold it, then the next ─────────────────
+        # A step is as many units as are read in parallel. Of a conversation it
+        # takes the next few signals; the rest waits its turn behind the other
+        # work, and is read seeing what the step before it wrote. The models are
+        # asked without the write lock; it is held from a step's first write to
+        # its fold, so nothing a pass wrote is left unfolded for someone else's
+        # action to publish under their name.
+        width = max(1, settings.extract_concurrency)
+        pool = ThreadPoolExecutor(max_workers=width) if width > 1 and len(work) > 1 else None
+        try:
+            while work:
+                step = []
+                for _ in range(min(width, len(work))):
+                    sigs, conversational = work.popleft()
+                    cut = size if conversational else len(sigs)
+                    step.append((sigs[:cut], conversational, sigs[cut:]))
+                read = self._read_step(step, pool)
+                with self.write_lock:
+                    for (sigs, _conversational, rest), (rows, complete) in zip(step, read):
+                        for rep, row in zip(sigs, rows):
+                            self._write_signal(rep, row, summary)
+                        if rest and complete:
+                            work.append((rest, True))
+                    self._fold_pass(summary)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         summary.entities = self._entities.stats.to_dict()
+
+    def _read_step(self, step: list[tuple], pool) -> list[tuple[list, bool]]:
+        """Read the units of one step, in parallel where there are several.
+
+        Nothing is written and the write lock is not held. Per unit: what was read
+        of its signals, in order, and whether that is all of them. A unit a model
+        failed on keeps what it had read; its other signals stay 'batched' and are
+        read at the next tick (of a conversation, from the first one not read, so
+        the order holds)."""
+        def run(unit) -> tuple[list, bool]:
+            sigs, conversational, _rest = unit
+            rows: list = []
+            try:
+                if not conversational:
+                    return [self._prepare(s, row)
+                            for s, row in zip(sigs, self._read(sigs, None, None))], True
+                earlier: list = []
+                for sig in sigs:
+                    view, focus = self._conversation(sig, earlier)
+                    (row,) = self._read([sig], [view], [focus])
+                    rows.append(self._prepare(sig, row))
+                    earlier.append((sig, row[1], row[0], row[2]))
+            except Exception:
+                log.exception("extraction failed; %d signals stay 'batched' and retry "
+                              "next tick", len(sigs) - len(rows))
+                return rows, False
+            return rows, True
+
+        if pool is None or len(step) == 1:
+            return [run(unit) for unit in step]
+        return list(pool.map(run, step))
+
+    def _prepare(self, rep, row) -> tuple:
+        """What is left to write of a signal that was read: the claims its text
+        supports, a compound subject sent back to the model once. Part of reading:
+        no write, no lock. Returns (claims, resolution, view, counters)."""
+        result, resolution, keep, view = row
+        counts = TickSummary()
+        kept = []
+        for j, ec in enumerate(result.claims):
+            if keep is not None and not (j < len(keep) and keep[j]):
+                log.info("dropping unsupported claim %s · %s (signal %s)",
+                         ec.entity_name, ec.property, rep.id[:12])
+                counts.claims_unsupported += 1
+                continue
+            kept.append(ec)
+        return self._repair_compound_subjects(rep, kept, counts), resolution, view, counts
+
+    def _write_signal(self, rep, row, summary: TickSummary) -> None:
+        """Write what one signal was read to say. Called with the write lock held."""
+        claims, resolution, view, counts = row
+        current = self._s.left.get_signal(rep.id)
+        if current is None or current.status != S_BATCHED:
+            # Erased, expired or already written while a model was reading it:
+            # nothing of it is written now.
+            return
+        _add(summary, counts)
+        members = self._s.left.signals_with_canonical(rep.id)
+        sources = sorted({m.source for m in members})
+        evidence_ids = sorted({m.id for m in members})
+        if resolution is not None or view is not None:
+            # What the signal was found to be about, in which conversation, and
+            # what it brought to mind: part of the record.
+            meta = dict(current.metadata or {})
+            if resolution is not None:
+                meta["subjects"] = [r.model_dump() for r in resolution.subjects]
+                meta["associations"] = [a.model_dump() for a in resolution.associations]
+                if resolution.meaning:
+                    meta["meaning"] = resolution.meaning
+            if view is not None:
+                meta["focus"] = list(view.focus)
+            self._s.left.update_signal_metadata(rep.id, meta)
+
+        now = time.time()
+        touched: list[str] = []
+        for ec in claims:
+            subjects = self._subjects_for(ec, rep.scope)
+            if not subjects:
+                # Ignored subject type, or a name we could not attach a fact
+                # to safely. Unattached beats attached to the wrong thing.
+                summary.claims_dropped += 1
+                continue
+            for entity in subjects:
+                self._write_claim_asking(ec, entity, rep, sources, evidence_ids, now, summary)
+                touched.append(entity.id)
+        if resolution is not None:
+            for r in resolution.subjects:
+                found = self._entities.find(r.name, r.entity_type, rep.scope)
+                if found is not None:
+                    touched.append(found.id)
+        for conv in (rep.context_id, rep.context_parent):
+            self._s.right.touch_context(conv, touched, rep.event_at)
+
+        self._s.left.set_signal_status([m.id for m in members], S_EXTRACTED)
+        summary.extracted_signals += len(members)
+
+    def _write_claim_asking(self, ec, entity, rep, sources, evidence_ids, now,
+                            summary: TickSummary) -> None:
+        """Write one claim of a pass. Called with the write lock held once.
+
+        A value compared by meaning needs a model's judgement first. That is not
+        asked while holding the lock: what the pass wrote so far is folded, the lock
+        is let go, the model is asked, and the claim is written again with the
+        answer. Writing a claim changes nothing before the point it asks at, so
+        writing it again is safe."""
+        answers: dict = {}
+        self._asked.answers = answers
+        try:
+            for attempt in range(_MAX_ASKS + 1):
+                if attempt == _MAX_ASKS:
+                    self._asked.answers = None           # ask while writing: see _MAX_ASKS
+                counts = TickSummary()
+                try:
+                    self._write_claim(ec, entity, rep, sources, evidence_ids, now, counts)
+                except _AskJudge as ask:
+                    self._fold_pass(summary)
+                    self.write_lock.release()
+                    try:
+                        answers[ask.key] = self._ask_judge(ask.key)
+                    finally:
+                        self.write_lock.acquire()
+                    continue
+                _add(summary, counts)
+                return
+        finally:
+            self._asked.answers = None
+
+    def _ask_judge(self, key: tuple):
+        """The model's answer to one question of `_judged`, or the error it ended in."""
+        prop, text, candidates = key
+        try:
+            judge = self.value_judge()
+            if judge is None:
+                return None
+            return _with_retry(lambda: judge.same_value(prop, text, list(candidates)))
+        except Exception as e:
+            return e
+
+    def _judged(self, prop: str, text: str, candidates: list[str]):
+        """A model's verdict on whether `text` restates one of `candidates`; None
+        without a judge.
+
+        A pass writes under the lock and asks without it: the first time a question
+        comes up this raises `_AskJudge`, and the claim is written again once the
+        answer is there (see `_write_claim_asking`). Anyone else is answered here."""
+        answers = getattr(self._asked, "answers", None)
+        if answers is None:
+            judge = self.value_judge()
+            if judge is None:
+                return None
+            return _with_retry(lambda: judge.same_value(prop, text, candidates))
+        key = (prop, text, tuple(candidates))
+        if key not in answers:
+            raise _AskJudge(key)
+        answer = answers[key]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def _read(self, sigs, views, focus) -> list[tuple]:
         """Resolve, extract and verify a few signals in one go.
@@ -752,11 +896,10 @@ class Pipeline:
         if worded and not self._direct and self._registry.matches_by_meaning(prop):
             verdict = None
             try:
-                judge = self.value_judge()
-                if judge is not None:
-                    verdict = _with_retry(lambda: judge.same_value(
-                        prop, value_wording(value, detail),
-                        [value_wording(c.value, c.detail) for c in worded]))
+                verdict = self._judged(prop, value_wording(value, detail),
+                                       [value_wording(c.value, c.detail) for c in worded])
+            except _AskJudge:
+                raise
             except Exception:
                 log.exception("content judgement failed; %r is kept as another content", value)
             if verdict is not None and verdict.match is not None:
@@ -786,7 +929,13 @@ class Pipeline:
             into = right.value_merged_into(into)
 
         text = value_wording(value, detail)
-        vec = self._embed.embed([text])[0]
+        # A claim written again after a judgement does not embed its value twice.
+        asked = getattr(self._asked, "answers", None)
+        vec = asked.get(("vec", text)) if asked is not None else None
+        if vec is None:
+            vec = self._embed.embed([text])[0]
+            if asked is not None:
+                asked[("vec", text)] = vec
         near = [(row, sim) for row, sim in right.search_values(
                     vec, entity_id=entity.id, prop=prop,
                     top_k=max(1, settings.value_candidates))
@@ -797,9 +946,9 @@ class Pipeline:
         direct = self._direct
         if near and not direct:
             try:
-                judge = self.value_judge()
-                verdict = _with_retry(lambda: judge.same_value(
-                    prop, text, [row["text"] for row, _ in near]))
+                verdict = self._judged(prop, text, [row["text"] for row, _ in near])
+            except _AskJudge:
+                raise
             except Exception:
                 log.exception("value judgement failed; %r is kept as a new value", value)
         def link(this: dict) -> None:

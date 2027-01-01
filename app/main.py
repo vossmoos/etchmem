@@ -762,7 +762,11 @@ def stats() -> StatsResponse:
 
 
 @router.get("/health", response_model=HealthResponse)
-def health() -> HealthResponse:
+async def health() -> HealthResponse:
+    """Answered on the event loop itself, not on a worker thread. A probe has to
+    get its answer while every worker thread is busy; otherwise a server that is
+    only busy is restarted as a dead one. Nothing here waits for memory: the
+    configuration is the one check made, as for every authenticated request."""
     svc = get_service()
     snap = stream.current()
     return HealthResponse(
