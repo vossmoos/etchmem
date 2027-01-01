@@ -341,9 +341,11 @@ number. A version is a point in that log, nothing anyone creates or names. It
 serves as a reference (`outreach@10`), a point to compare with and a point to
 return to.
 
-- **One step is one version.** A worker run, one published draft, one thing a
-  person wrote, one restore: whatever changes in it is one version, with who
-  published it (`auto` for automatic validation) and, for a person, their note.
+- **One step is one version.** What the worker read together, one published
+  draft, one thing a person wrote, one restore: whatever changes in it is one
+  version, with who published it (`auto` for automatic validation) and, for a
+  person, their note. A short worker run is one step; a long one publishes step
+  by step, so a backlog becomes several versions, not one at its end.
 - A draft, a discard and a confirmation publish nothing: no version.
 - `GET /v1/history` lists the current version of every scope;
   `GET /v1/history?scope=sales` that scope's history.
@@ -1044,6 +1046,17 @@ and returns `202` immediately; the worker drains
 one tick on demand. Run one etchmem process per database (or per
 `ETCHMEM_DATABASE_SCHEMA`): the worker assumes it is the only one folding.
 
+A tick reads its signals in steps: as many units as `ETCHMEM_EXTRACT_CONCURRENCY`
+allows, a unit being a few loose signals or the next few of one conversation.
+The models are asked without holding memory's write lock; each step is then
+written and folded before the next is read. So a long tick does not keep anyone
+from writing (`/train`, reviews, a restore wait for one step's write at most, not
+for the tick), the beliefs of a backlog appear while the rest is still being
+read, and a restart or a failing model costs the signals that were in flight,
+never the tick. The lock is still held for what writing itself needs: embeddings,
+and the model that settles a contested value. `GET /health` is answered without
+a worker thread, so a busy server still answers its probe.
+
 ## Storage: PostgreSQL + pgvector, or DuckDB
 
 Set `ETCHMEM_DATABASE_URL` and etchmem keeps everything in PostgreSQL:
@@ -1515,7 +1528,9 @@ Via environment / `.env` (see `.env.example`). Highlights:
   over into a new thread.
 - `ETCHMEM_EXTRACT_LLM_BATCH_SIZE` (6) / `ETCHMEM_EXTRACT_CONCURRENCY` (4) —
   signals per model call and parallel calls. Use 1 with small models: several
-  signals in one prompt get their subjects and facts mixed.
+  signals in one prompt get their subjects and facts mixed. Together they are
+  also the size of a step: what is read before it is written and folded (the
+  signals of a conversation are read one by one, a batch of them per step).
 - `ETCHMEM_CLAIMS_ANONYMIZATION` — anonymize personal data in claims/etches
   (see above). Default `false`.
 - `ETCHMEM_DETAIL_DEFAULT` (true) — every claim may keep the author's full
