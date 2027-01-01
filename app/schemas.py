@@ -266,6 +266,13 @@ class EtchOut(BaseModel):
     last_occurred_at: float = Field(
         0.0, description="The latest date on those statements: when it was last "
                          "stated to hold. 0.0 = not known.")
+    dated_at: float = Field(
+        0.0, description="`occurred_at` over the statements that carried a date of "
+                         "their own: read from the text or declared on the signal. "
+                         "0.0 = none did, and `occurred_at` is only when the "
+                         "signals arrived.")
+    last_dated_at: float = Field(
+        0.0, description="The latest date that was given. 0.0 = none was.")
     created_at: float
     updated_at: float
 
@@ -469,6 +476,10 @@ class ClaimOut(BaseModel):
     evidence_signal_ids: list[str] = Field(default_factory=list)
     scope: str | None = None
     event_time: float = 0.0
+    dated_time: float = Field(
+        0.0, description="The newest date that was given for it: read from the text "
+                         "or declared on the signal. 0.0 = none was, and "
+                         "`event_time` is when the signal arrived.")
     ingest_time: float = 0.0
     created_at: float = 0.0
 

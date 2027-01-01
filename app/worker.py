@@ -44,7 +44,7 @@ from app.gate import ROUTE_CONTESTED, route_and_resolve, select_details
 from app.hashing import claim_hash
 from app.stores import (
     C_NEW, C_CONSOLIDATED, S_BATCHED, S_EXTRACTED, S_NEW,
-    Claim, Etch, Stores, content_key, item_id, occurred_span, pair_sig, value_id,
+    Claim, Etch, Stores, content_key, dated_span, item_id, occurred_span, pair_sig, value_id,
     E_APPROVED, E_DEPRECATED, NAME_ONLY, R_APPROVED, R_CANDIDATE, R_REJECTED,
     WAIT_DISPUTED, WAIT_EVIDENCE, WAIT_PERSON, WAIT_REOPENED,
 )
@@ -105,10 +105,18 @@ def resolve_event_time(extracted_iso: str | None, signal) -> float:
     authoritative, and an extractor misreading a date corrupts the timeline
     silently, which is worse than losing the finer-grained date.
     """
+    return resolve_dated_time(extracted_iso, signal) or signal.event_at
+
+
+def resolve_dated_time(extracted_iso: str | None, signal) -> float:
+    """The date that was given for this claim's fact: sources 1 and 2 of
+    `resolve_event_time`, in the same order of precedence. 0.0 when the text
+    stated none and the signal declared none: all that is known then is when
+    the signal arrived, which is not when the fact became true."""
     declared = signal.occurred_at or 0.0
     if declared and settings.occurred_at_precedence == "declared":
         return declared
-    return _parse_event_time(extracted_iso, signal.event_at)
+    return _parse_event_time(extracted_iso, declared)
 
 
 def _with_retry(fn):
@@ -841,6 +849,7 @@ class Pipeline:
                                                detail, summary)
         else:
             cid = claim_hash(entity.id, ec.property, value_norm, ec.polarity)
+        dated = resolve_dated_time(ec.event_time, rep)
         claim = Claim(
             id=cid,
             entity_id=entity.id,
@@ -849,7 +858,9 @@ class Pipeline:
             value=value,
             value_norm=value_norm,
             polarity=ec.polarity,
-            event_time=resolve_event_time(ec.event_time, rep),
+            event_time=dated or rep.event_at,
+            dated_time=dated,
+            first_dated_time=dated,
             ingest_time=now,
             sources=sources,
             evidence_signal_ids=evidence_ids,
@@ -1246,7 +1257,7 @@ class Pipeline:
                            or _active(item.values) != _active(decision.values))
                 version = item.version + 1 if changed else item.version
                 created_at = item.created_at
-            occurred = occurred_span(claims)
+            occurred, dated = occurred_span(claims), dated_span(claims)
             right.upsert_etch(Etch(
                 id=iid, entity_id=entity_id, entity_name=entity_name, property=prop,
                 current_value=content or name, status=status, confidence=confidence,
@@ -1257,7 +1268,8 @@ class Pipeline:
                 created_at=created_at, updated_at=now, details=item_details,
                 evidence=decision.evidence, values=decision.values, state=E_APPROVED,
                 parent_id=parent_id, item_key=key, item_name=name,
-                occurred_at=occurred[0], last_occurred_at=occurred[1]))
+                occurred_at=occurred[0], last_occurred_at=occurred[1],
+                dated_at=dated[0], last_dated_at=dated[1]))
             if changed:
                 event_at = max((c.event_time for c in claims if c.event_time), default=now)
                 right.add_version(iid, version, content or name, status, confidence, narrative,
@@ -1498,6 +1510,7 @@ class Pipeline:
             # A list spans its items; a single belief is dated by the
             # statements of the value now in force.
             occurred = occurred_span(claims, None if is_list else value)
+            dated = dated_span(claims, None if is_list else value)
             etch = Etch(
                 id=etch_id, entity_id=entity_id, entity_name=entity_name, property=prop,
                 current_value=value, status=status, confidence=confidence,
@@ -1509,6 +1522,7 @@ class Pipeline:
                 value_entity_id=value_entity_id, details=details,
                 evidence=evidence, values=values,
                 occurred_at=occurred[0], last_occurred_at=occurred[1],
+                dated_at=dated[0], last_dated_at=dated[1],
             )
             self._s.right.upsert_etch(etch)
 

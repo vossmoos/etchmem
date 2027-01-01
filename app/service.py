@@ -117,6 +117,7 @@ def _etch_out(e: Etch, **override) -> EtchOut:
         claim_ids=e.claim_ids, source_ids=e.source_ids,
         state=e.state or E_APPROVED, parent_id=e.parent_id, item_name=e.item_name,
         occurred_at=e.occurred_at, last_occurred_at=e.last_occurred_at,
+        dated_at=e.dated_at, last_dated_at=e.last_dated_at,
         created_at=e.created_at, updated_at=e.updated_at)
     fields.update(override)
     return EtchOut(**fields)
@@ -132,7 +133,7 @@ def _claim_out(c) -> ClaimOut:
         value=c.value, polarity=c.polarity, detail=c.detail,
         corroboration_count=c.corroboration_count, confidence=c.confidence,
         sources=c.sources, evidence_signal_ids=c.evidence_signal_ids,
-        scope=c.scope, event_time=c.event_time,
+        scope=c.scope, event_time=c.event_time, dated_time=c.dated_time,
         ingest_time=c.ingest_time, created_at=c.created_at)
 
 
@@ -455,6 +456,7 @@ class MemoryService(Governance, Versions):
             claim_ids=e.claim_ids, source_ids=e.source_ids, state=e.state or E_APPROVED,
             parent_id=e.parent_id, item_name=e.item_name,
             occurred_at=e.occurred_at, last_occurred_at=e.last_occurred_at,
+            dated_at=e.dated_at, last_dated_at=e.last_dated_at,
             created_at=e.created_at, updated_at=e.updated_at) for e, etype in rows]
         self._tag(out)
         for item in out:
@@ -639,16 +641,18 @@ class MemoryService(Governance, Versions):
                 values = snap.get("values") or []
                 # The dates on the row describe today's value. Of an older one
                 # only the newest fact behind it was kept.
-                occurred = (0.0, snap.get("event_at") or 0.0)
+                # Whether that fact carried a date of its own was not kept.
+                occurred, dated = (0.0, snap.get("event_at") or 0.0), (0.0, 0.0)
             else:
-                occurred = (e.occurred_at, e.last_occurred_at)
+                occurred, dated = (e.occurred_at, e.last_occurred_at), (e.dated_at, e.last_dated_at)
             if status == "contested":
                 contested += 1
             out.append(_etch_out(
                 e, current_value=value, status=status, confidence=confidence,
                 narrative=narrative, version=version, details=details,
                 evidence=evidence, values=values, updated_at=updated_at,
-                occurred_at=occurred[0], last_occurred_at=occurred[1]))
+                occurred_at=occurred[0], last_occurred_at=occurred[1],
+                dated_at=dated[0], last_dated_at=dated[1]))
             if e.id in views:
                 _reduce(out[-1], views[e.id])
         self._attach_quotes(out, as_of_ts, as_of_basis, full=quotes == "full",

@@ -1,13 +1,14 @@
 """
 Tests for when a belief happened: `occurred_at` / `last_occurred_at` on every
-belief and list item, and the date filter of the belief list. No network, no
-LLM key.
+belief and list item, the date filter of the belief list, and `dated_at` /
+`last_dated_at`, which count only a date that was given. No network, no LLM key.
 """
 from __future__ import annotations
 
 import os
 import tempfile
 import textwrap
+import time
 
 os.environ["EMBEDDING_PROVIDER"] = "fake"
 
@@ -52,9 +53,18 @@ FACTS = {
 }
 
 
+# The same, deposited by a test itself. Without a day it is deposited undated.
+LATER = {
+    "cato has a plant manager": ("Cato", "leadership_change", "new plant manager", None, None),
+    "a dated paper on cato's plant manager": ("Cato", "leadership_change", "new plant manager", "2026-08-01", None),
+    "cato is on the bronze plan": ("Cato", "tier", "bronze", None, None),
+    "dora's report, read without a date": ("Dora", "tier", "bronze", None, "2026-02-14T00:00:00Z"),
+}
+
+
 class Scripted(ClaimExtractor):
     def extract(self, signal_text: str, known_entities=None) -> ExtractionResult:
-        name, prop, value, _, stated = FACTS[signal_text.strip()]
+        name, prop, value, _, stated = (FACTS | LATER)[signal_text.strip()]
         return ExtractionResult(claims=[ExtractedClaim(
             entity_name=name, entity_type="company", property=prop, value=value,
             confidence=0.9, event_time=stated)])
@@ -91,6 +101,18 @@ def svc(monkeypatch):
 
 def by_value(resp) -> dict:
     return {e.item_name or e.current_value: e for e in resp.etches}
+
+
+def say(svc, text: str) -> None:
+    """Deposit one of the LATER facts, with its day when it has one."""
+    day = LATER[text][3]
+    svc.remember(text, f"later-{abs(hash(text))}", "market", extract_mode="immediate",
+                 occurred_at=f"{day}T00:00:00Z" if day else None)
+    svc.sleep()
+
+
+def dates(etch) -> tuple:
+    return etch.occurred_at, etch.last_occurred_at, etch.dated_at, etch.last_dated_at
 
 
 def test_an_item_is_dated_by_its_earliest_and_latest_statement(svc):
@@ -210,3 +232,93 @@ def test_a_database_from_before_the_dates_is_upgraded(svc):
     assert len(repeated) == 2
     assert all(after[i] == (before[i][1], before[i][1]) for i in repeated)
     assert all(after[i] == before[i] for i in before if i not in repeated)
+
+
+
+# ── a date that was given, and a time that is only when it arrived ───────────
+
+def test_a_declared_date_is_a_date_that_was_given(svc):
+    for etch in svc.etches(items=True).etches + svc.etches().etches:
+        assert (etch.dated_at, etch.last_dated_at) == (etch.occurred_at, etch.last_occurred_at)
+        assert etch.dated_at > 0
+    coo = by_value(svc.etches(property="leadership_change", items=True))["new COO"]
+    assert coo.dated_at == ts("2026-02-14")                 # the date in the text
+
+
+def test_a_statement_without_a_date_is_timed_by_its_arrival_but_not_dated(svc):
+    started = time.time()
+    say(svc, "cato is on the bronze plan")
+    tier = next(e for e in svc.know("Cato").etches if e.property == "tier")
+    assert started <= tier.occurred_at == tier.last_occurred_at <= time.time()   # as before
+    assert (tier.dated_at, tier.last_dated_at) == (0.0, 0.0)  # nothing said when it happened
+    listed = by_value(svc.etches(property="tier"))["bronze"]
+    assert dates(listed) == dates(tier)
+    (claim,) = svc.dossier(tier.id).claims
+    assert claim.dated_time == 0.0 and claim.event_time == tier.occurred_at
+
+
+def test_a_date_in_the_text_dates_a_signal_that_declared_none(svc):
+    say(svc, "dora's report, read without a date")
+    tier = next(e for e in svc.know("Dora").etches if e.property == "tier")
+    assert dates(tier) == (ts("2026-02-14"),) * 4
+
+
+def test_what_a_person_teaches_is_dated_by_when_they_taught_it(svc):
+    started = time.time()
+    svc.train(scope="market", by="ann", subject="Eos", subject_type="company",
+              property="tier", value="platinum", text="Eos is on the platinum plan.")
+    tier = next(e for e in svc.know("Eos").etches if e.property == "tier")
+    assert started <= tier.dated_at == tier.occurred_at <= time.time()
+
+
+def test_one_dated_statement_dates_what_was_also_said_undated(svc):
+    say(svc, "cato has a plant manager")                    # arrives now, undated
+    item = by_value(svc.etches(property="leadership_change", items=True))["new plant manager"]
+    assert item.dated_at == 0.0 and item.occurred_at > ts("2026-08-01")
+    say(svc, "a dated paper on cato's plant manager")       # the same, dated last August
+    item = by_value(svc.etches(property="leadership_change", items=True))["new plant manager"]
+    assert (item.dated_at, item.last_dated_at) == (ts("2026-08-01"), ts("2026-08-01"))
+    assert item.occurred_at == ts("2026-08-01")             # earliest of both
+    assert item.last_occurred_at > ts("2026-08-01")         # when the undated one arrived
+    whole = next(e for e in svc.etches(property="leadership_change").etches
+                 if e.entity_name == "Cato")
+    assert (whole.dated_at, whole.last_dated_at) == (ts("2026-08-01"), ts("2026-08-01"))
+
+
+def test_rest_and_an_older_value_carry_the_given_dates(svc):
+    say(svc, "cato is on the bronze plan")
+    client = TestClient(app_main.app)
+    rows = {e["entity_name"]: e for e in client.get("/etches", params={"property": "tier"}).json()["etches"]}
+    assert rows["Cato"]["dated_at"] == 0.0 and rows["Cato"]["occurred_at"] > 0
+    assert rows["Acme"]["dated_at"] == ts("2026-04-02")
+    assert rows["Acme"]["last_dated_at"] == ts("2026-05-01")
+    then = svc.know("Acme", as_of="2026-02-01T00:00:00Z", as_of_basis="event")
+    tier = next(e for e in then.etches if e.property == "tier")
+    assert (tier.dated_at, tier.last_dated_at) == (0.0, 0.0)  # not kept for an older value
+
+
+def test_a_database_from_before_the_given_dates_is_upgraded(svc):
+    for text in LATER:
+        say(svc, text)
+    before = {e.id: dates(e) for e in svc.etches(items=True).etches + svc.etches().etches}
+    undated = {i for i, d in before.items() if not d[2]}
+    mixed = {i for i, d in before.items() if d[2] and d[1] != d[3]}
+    assert len(undated) == 1 and len(mixed) == 2 and len(before) == 11
+    left, right = svc.stores.left, svc.stores.right
+    # The tables as the version before left them: without the columns.
+    for store, table, dropped in ((right, "etches", ("dated_at", "last_dated_at")),
+                                  (left, "claims", ("dated_time", "first_dated_time"))):
+        kept = ", ".join(c for c in store._db.columns(table) if c not in dropped)
+        store._x(f"CREATE TABLE {table}_old AS SELECT {kept} FROM {table}")
+        store._x(f"DROP TABLE {table}")
+        store._x(f"ALTER TABLE {table}_old RENAME TO {table}")
+    with left._lock:
+        left._migrate()
+    with right._lock:
+        right._migrate()
+    assert left.dated_missing and right.dated_missing
+    assert svc.stores.backfill_dated() == len(before) - len(undated)
+    assert not right.dated_missing
+    after = {e.id: dates(e) for e in svc.etches(items=True).etches + svc.etches().etches}
+    assert after == before
+

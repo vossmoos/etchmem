@@ -718,7 +718,25 @@ dates on the statements behind it (a date read from the text, else the signal's
 | `occurred_at` | The earliest date on the statements of the current value: since when it holds, or when the event took place. |
 | `last_occurred_at` | The latest date on those statements: when it was last stated to hold. |
 
-Both are epoch seconds; `0.0` means not known. A single belief is dated by its
+Both are epoch seconds; `0.0` means not known. They are never empty for a belief
+that rests on a statement, because a statement without a date is timed by when
+its signal arrived. That orders statements well, but it is not when anything
+happened: a page about a 2019 project, deposited today without a date, gives a
+belief that looks like news from today. Two more fields tell the two apart:
+
+| Field | Meaning |
+|---|---|
+| `dated_at` | `occurred_at`, counting only the statements that carried a date of their own: one read from the text, or the signal's declared `occurred_at`. `0.0` = none did. |
+| `last_dated_at` | `last_occurred_at`, counted the same way. `0.0` = none did. |
+
+When `dated_at` is `0.0`, all that is known is when the belief was deposited:
+do not present it as recent, and do not count it as an event inside a period.
+When some statements carried a date and others did not, `dated_at` and
+`last_dated_at` span the dated ones, and `last_occurred_at` may be later (the
+arrival of an undated repeat). What a person teaches (`/train`) is dated by when
+they taught it. A claim carries the same as `dated_time` next to `event_time`.
+
+A single belief is dated by its
 current value, not by the values before it. An item of a list is dated on its
 own. A list spans its items. The two differ when several sources report one
 thing on different days: three articles about one appointment give one item,
@@ -739,14 +757,19 @@ curl "localhost:8000/v1/etches?entity_type=company&items=true\
   entry has its own date. Beliefs that are not lists come back as before.
 - `sort=occurred` orders by `occurred_at`, newest first (default: last changed).
 
-`know`, `items`, `dossier`, `export` and `associate` return the same two fields.
-With `as_of`, `occurred_at` is `0.0`: the dates describe today's value, and of an
-older one only the newest fact behind it was kept (`last_occurred_at`).
+`know`, `items`, `dossier`, `export` and `associate` return the same four fields.
+With `as_of`, `occurred_at`, `dated_at` and `last_dated_at` are `0.0`: the dates
+describe today's value, and of an older one only the newest fact behind it was
+kept (`last_occurred_at`). The date filter and `sort=occurred` go by
+`occurred_at`, as before.
 
 Upgrading: the columns are added at the first start and filled from the
 statements each belief rests on. A statement that was repeated before the
 upgrade kept only its newest date, so such a belief starts with `occurred_at`
-equal to `last_occurred_at`.
+equal to `last_occurred_at`. `dated_at` and `last_dated_at` are filled the same
+way at the first start of a version that has them: a statement's time counts as
+a date that was given unless it is exactly the arrival time of a signal that
+declared no `occurred_at`.
 
 ## How beliefs change over time
 

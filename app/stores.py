@@ -112,6 +112,12 @@ class Claim:
     # recency rule needs), `first_event_time` the earliest (since when).
     event_time: float = 0.0
     first_event_time: float = 0.0
+    # The same two, counting only a date that was given: read from the text or
+    # declared on the signal. `event_time` falls back to when the signal
+    # arrived, which orders statements well but is not when anything happened.
+    # 0.0 = no statement of this claim carried a date.
+    dated_time: float = 0.0
+    first_dated_time: float = 0.0
     ingest_time: float = 0.0
     sources: list[str] = field(default_factory=list)
     evidence_signal_ids: list[str] = field(default_factory=list)
@@ -184,6 +190,11 @@ class Etch:
     # 0.0 = not known. A list spans its items.
     occurred_at: float = 0.0
     last_occurred_at: float = 0.0
+    # The same span over the statements that carried a date of their own (read
+    # from the text or declared on the signal). 0.0 = none did: `occurred_at`
+    # is then only when the signals arrived.
+    dated_at: float = 0.0
+    last_dated_at: float = 0.0
 
 
 @dataclass
@@ -200,15 +211,45 @@ def occurred_span(claims: Sequence[Claim], value: str | None = None) -> tuple[fl
     value (the current one of a single belief); when none carries it, as after
     a resolver reworded it, every asserting statement counts. (0.0, 0.0) = no
     dated statement."""
-    asserted = [c for c in claims if c.polarity == "asserted" and c.event_time]
+    asserted = _asserting(claims, value)
+    timed = [c for c in asserted if c.event_time]
+    if not timed:
+        return 0.0, 0.0
+    return (min(c.first_event_time or c.event_time for c in timed),
+            max(c.event_time for c in timed))
+
+
+def dated_span(claims: Sequence[Claim], value: str | None = None) -> tuple[float, float]:
+    """`occurred_span` over the statements that carried a date of their own:
+    read from the text or declared on the signal. A statement dated only by
+    when its signal arrived does not count. (0.0, 0.0) = none carried a date."""
+    dated = [c for c in _asserting(claims, value) if c.dated_time]
+    if not dated:
+        return 0.0, 0.0
+    return (min(c.first_dated_time or c.dated_time for c in dated),
+            max(c.dated_time for c in dated))
+
+
+def _asserting(claims: Sequence[Claim], value: str | None) -> list[Claim]:
+    """The statements that assert a belief: those of `value` when one is given
+    and any statement carries it, else every asserting statement."""
+    asserted = [c for c in claims if c.polarity == "asserted"]
     if value is not None:
         wanted = normalize_value(value)
         asserted = [c for c in asserted
                     if wanted in (c.value_norm, normalize_value(c.detail or ""))] or asserted
-    if not asserted:
-        return 0.0, 0.0
-    return (min(c.first_event_time or c.event_time for c in asserted),
-            max(c.event_time for c in asserted))
+    return asserted
+
+
+def _newest(*times: float | None) -> float:
+    """The latest of the times that are known (0.0 and None are not)."""
+    known = [t for t in times if t]
+    return max(known) if known else 0.0
+
+
+def _earliest(*times: float | None) -> float:
+    known = [t for t in times if t]
+    return min(known) if known else 0.0
 
 
 def _j(x: Any) -> str:
@@ -289,13 +330,14 @@ _N_SIGNAL_COLS = len(_SIGNAL_COLS.split(","))
 _CLAIM_COLS = """id, entity_id, entity_name, property, value, value_norm,
                 polarity, event_time, ingest_time, sources,
                 evidence_signal_ids, corroboration_count, confidence, scope,
-                status, created_at, updated_at, value_entity_id, detail, first_event_time"""
+                status, created_at, updated_at, value_entity_id, detail, first_event_time,
+                dated_time, first_dated_time"""
 
 _ETCH_COLS = """id, entity_id, entity_name, property, current_value, status,
                 confidence, narrative, version, scope, source, claim_ids,
                 source_ids, created_at, updated_at, embedding, value_entity_id,
                 details, evidence, value_weights, state, parent_id, item_key,
-                item_name, occurred_at, last_occurred_at"""
+                item_name, occurred_at, last_occurred_at, dated_at, last_dated_at"""
 
 # List items live in the same table as the beliefs they belong to; every read
 # of "the beliefs" leaves them out.
@@ -357,7 +399,9 @@ class LeftStore:
                     status              VARCHAR,
                     created_at          {DOUBLE},
                     updated_at          {DOUBLE},
-                    first_event_time    {DOUBLE}
+                    first_event_time    {DOUBLE},
+                    dated_time          {DOUBLE},
+                    first_dated_time    {DOUBLE}
                 )""")
             self._migrate()
             for sql in (
@@ -394,6 +438,26 @@ class LeftStore:
             self._x("ALTER TABLE claims ADD COLUMN first_event_time {DOUBLE}")
             self._x("UPDATE claims SET first_event_time = event_time "
                     "WHERE first_event_time IS NULL")
+        # Statements written before the given dates were kept apart. A time is
+        # a date that was given unless it is exactly when a signal without a
+        # declared date arrived: that is where an undated statement got its time.
+        self.dated_missing = "dated_time" not in ccols
+        if self.dated_missing:
+            for col in ("dated_time", "first_dated_time"):
+                self._x(f"ALTER TABLE claims ADD COLUMN {col} {{DOUBLE}}")
+            # Set-based, as anti-joins: one pass over each table however large.
+            arrived = ("EXISTS (SELECT 1 FROM signals s WHERE s.created_at = claims.{col} "
+                       "AND COALESCE(s.occurred_at, 0) = 0)")
+            self._x("UPDATE claims SET dated_time = 0, first_dated_time = 0")
+            for target, col in (("dated_time", "event_time"),
+                                ("first_dated_time", "first_event_time")):
+                self._x(f"UPDATE claims SET {target} = {col} "
+                        f"WHERE COALESCE({col}, 0) <> 0 AND NOT {arrived.format(col=col)}")
+            # One given date among several statements is both its first and its newest.
+            self._x("UPDATE claims SET dated_time = first_dated_time "
+                    "WHERE dated_time = 0 AND first_dated_time <> 0")
+            self._x("UPDATE claims SET first_dated_time = dated_time "
+                    "WHERE first_dated_time = 0 AND dated_time <> 0")
 
     # ── signals ──────────────────────────────────────────────────────────
 
@@ -485,7 +549,7 @@ class LeftStore:
         with self._lock:
             existing = self._x(
                 """SELECT sources, evidence_signal_ids, corroboration_count, event_time,
-                          detail, first_event_time
+                          detail, first_event_time, dated_time, first_dated_time
                    FROM claims WHERE id = ?""", [claim.id]).fetchone()
             if existing:
                 sources = sorted(set(_u(existing[0], []) + claim.sources))
@@ -499,27 +563,33 @@ class LeftStore:
                 detail = existing[4]
                 if claim.detail and (not detail or claim.event_time >= (existing[3] or 0.0)):
                     detail = claim.detail
+                dated = _newest(existing[6], claim.dated_time)
+                first_dated = _earliest(existing[7], existing[6], claim.first_dated_time,
+                                        claim.dated_time)
                 self._x(
                     """UPDATE claims SET sources = ?, evidence_signal_ids = ?,
                        corroboration_count = ?, event_time = ?, detail = ?, status = ?,
-                       updated_at = ?, first_event_time = ? WHERE id = ?""",
+                       updated_at = ?, first_event_time = ?, dated_time = ?,
+                       first_dated_time = ? WHERE id = ?""",
                     [_j(sources), _j(evidence), count, event_time, detail, C_NEW,
-                     time.time(), first, claim.id])
+                     time.time(), first, dated, first_dated, claim.id])
             else:
                 self._x(
                     """INSERT INTO claims (id, entity_id, entity_name, property, value,
                         value_norm, polarity, event_time, ingest_time, sources,
                         evidence_signal_ids, corroboration_count, confidence, scope,
                         status, created_at, updated_at, value_entity_id, detail,
-                        first_event_time)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        first_event_time, dated_time, first_dated_time)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     [claim.id, claim.entity_id, claim.entity_name, claim.property,
                      claim.value, claim.value_norm, claim.polarity, claim.event_time,
                      claim.ingest_time, _j(claim.sources), _j(claim.evidence_signal_ids),
                      claim.corroboration_count, claim.confidence, claim.scope,
                      claim.status, claim.created_at, claim.updated_at,
                      claim.value_entity_id, claim.detail,
-                     claim.first_event_time or claim.event_time])
+                     claim.first_event_time or claim.event_time,
+                     claim.dated_time or 0.0,
+                     _earliest(claim.first_dated_time, claim.dated_time)])
 
     def pairs_with_new_claims(self) -> list[tuple[str, str]]:
         with self._lock:
@@ -745,7 +815,8 @@ class LeftStore:
             sources=_u(r[9], []), evidence_signal_ids=_u(r[10], []),
             corroboration_count=r[11], confidence=r[12], scope=r[13], status=r[14],
             created_at=r[15], updated_at=r[16], value_entity_id=r[17], detail=r[18],
-            first_event_time=r[19] or r[7] or 0.0)
+            first_event_time=r[19] or r[7] or 0.0,
+            dated_time=r[20] or 0.0, first_dated_time=r[21] or r[20] or 0.0)
 
 
 # ── Right store ──────────────────────────────────────────────────────────────
@@ -979,6 +1050,11 @@ class RightStore:
         for col in ("occurred_at", "last_occurred_at"):
             if col not in cols:
                 self._x(f"ALTER TABLE etches ADD COLUMN {col} {{DOUBLE}}")
+        # The same for the dates that were given: `Stores.backfill_dated`.
+        self.dated_missing = "dated_at" not in cols
+        for col in ("dated_at", "last_dated_at"):
+            if col not in cols:
+                self._x(f"ALTER TABLE etches ADD COLUMN {col} {{DOUBLE}}")
         if "reason" not in self._db.columns("claim_reviews"):
             self._x("ALTER TABLE claim_reviews ADD COLUMN reason VARCHAR")
         vcols = self._db.columns("etch_versions")
@@ -1171,15 +1247,17 @@ class RightStore:
                     current_value, status, confidence, narrative, version, scope,
                     source, claim_ids, source_ids, created_at, updated_at, embedding,
                     value_entity_id, details, evidence, value_weights, state,
-                    parent_id, item_key, item_name, occurred_at, last_occurred_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,{VEC},?,?,?,?,?,?,?,?,?,?)""",
+                    parent_id, item_key, item_name, occurred_at, last_occurred_at,
+                    dated_at, last_dated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,{VEC},?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [e.id, e.entity_id, e.entity_name, e.property, e.current_value, e.status,
                  e.confidence, e.narrative, e.version, e.scope, e.source,
                  _j(e.claim_ids), _j(e.source_ids), e.created_at, e.updated_at,
                  self._db.vec(e.embedding), e.value_entity_id, _j(e.details),
                  _j(e.evidence), _j(e.values), e.state or E_APPROVED,
                  e.parent_id, e.item_key, e.item_name,
-                 e.occurred_at or None, e.last_occurred_at or None])
+                 e.occurred_at or None, e.last_occurred_at or None,
+                 e.dated_at or None, e.last_dated_at or None])
 
     def items_of(self, parent_id: str, include_deprecated: bool = True) -> list[Etch]:
         """The items of one list, each a belief of its own, by name."""
@@ -1770,7 +1848,8 @@ class RightStore:
                     evidence=_u(r[18], {}), values=_u(r[19], []),
                     state=r[20] or E_APPROVED, parent_id=r[21], item_key=r[22],
                     item_name=r[23], occurred_at=r[24] or 0.0,
-                    last_occurred_at=r[25] or 0.0)
+                    last_occurred_at=r[25] or 0.0, dated_at=r[26] or 0.0,
+                    last_dated_at=r[27] or 0.0)
 
 
     # ── values compared by meaning ──────────────────────────────────────────
@@ -2091,6 +2170,8 @@ class Stores:
         self.engine = self.left._db.engine
         if self.right.occurred_missing:
             self.backfill_occurred()
+        if self.right.dated_missing:
+            self.backfill_dated()
 
     def backfill_occurred(self) -> int:
         """Date the beliefs folded before `occurred_at` was kept, from the
@@ -2115,4 +2196,25 @@ class Stores:
                          [first, last, etch_id])
             done += 1
         right.occurred_missing = False
+        return done
+
+    def backfill_dated(self) -> int:
+        """Give the beliefs folded before `dated_at` was kept the dates their
+        statements carry. Runs once, when the columns are added; returns how
+        many beliefs have a date that was given."""
+        right = self.right
+        with right._lock:
+            rows = right._x(
+                "SELECT id, claim_ids, current_value, parent_id FROM etches").fetchall()
+        lists = {r[3] for r in rows if r[3]}
+        done = 0
+        for etch_id, claim_ids, value, parent_id in rows:
+            claims = self.left.claims_by_ids(_u(claim_ids, []))
+            narrow = None if (parent_id or etch_id in lists) else value
+            first, last = dated_span(claims, narrow)
+            with right._lock:
+                right._x("UPDATE etches SET dated_at = ?, last_dated_at = ? WHERE id = ?",
+                         [first or None, last or None, etch_id])
+            done += bool(first)
+        right.dated_missing = False
         return done
